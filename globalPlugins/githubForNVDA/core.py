@@ -250,9 +250,28 @@ def error_text(code, data=None, headers=None):
 				else:
 					parts.append(str(item))
 			detail = (detail + ": " + "; ".join(parts)).strip(": ")
-	elif isinstance(data, str) and code in (0, -1):
+	elif isinstance(data, str) and code in (0, -2, -9):
 		detail = data
+	if code == -2:
+		return detail or _("A file on this computer could not be read or written.")  # a ready-made sentence
+	if code == -9:
+		# A bug or an unexpected condition inside the add-on, never a GitHub or network problem.
+		return (
+			_("Something unexpected went wrong inside the add-on.")
+			+ (" " + _("Reason: {reason}.").format(reason=truncate(detail, 160).rstrip(".")) if detail else "")
+			+ " " + _("The NVDA log has the details; please report it to the developer.")
+		)
 	if code == 0:
+		lowered = detail.lower()
+		if "timed out" in lowered or "timeout" in lowered:
+			return _("GitHub did not answer in time. Check your internet connection and try again.")
+		if "ssl" in lowered or "certificate" in lowered:
+			return _(
+				"A secure connection to GitHub could not be made. Check that the date and time of this computer "
+				"are correct, and that no antivirus or proxy is interfering with secure connections."
+			)
+		if "proxy" in lowered:
+			return _("The proxy server blocked or did not answer the connection to GitHub. Check your proxy settings.")
 		return _("Could not reach GitHub. Check your internet connection and try again.")
 	if code == 401:
 		return _("GitHub rejected your token. Set a new token in NVDA Settings under GitHub for NVDA.")
@@ -272,9 +291,18 @@ def error_text(code, data=None, headers=None):
 				"Your organization requires single sign-on. Open github.com/settings/tokens "
 				"and authorize this token for the organization."
 			)
-		return (_("Permission denied. Your token may be missing a required permission.") + " " + detail).strip()
+		needs = str(headers.get("X-Accepted-OAuth-Scopes") or headers.get("X-Accepted-GitHub-Permissions") or "").strip()
+		if needs:
+			needs = " " + _("This action needs a token with: {permissions}.").format(permissions=truncate(needs, 120))
+		return (_("Permission denied. Your token may be missing a required permission.") + needs + " " + detail).strip()
 	if code == 404:
-		return (_("Not found, or your token cannot access it.") + " " + detail).strip()
+		hint = _("Not found, or your token cannot access it.")
+		try:
+			if not has_token():
+				hint = _("Not found. If it is private, set your token in NVDA Settings under GitHub for NVDA first.")
+		except Exception:
+			pass
+		return (hint + " " + detail).strip()
 	if code == 409:
 		return (
 			_("Conflict. The item changed on GitHub or is in a state that does not allow this.")
@@ -619,6 +647,9 @@ CONFIG_SPEC = {
 	"askCommitMessage": "boolean(default=False)",
 	"uploadProgressBeep": "boolean(default=True)",
 	"downloadFolder": "string(default='')",
+	"autoUpdate": "boolean(default=True)",
+	"downloadSort": "string(default='most')",
+	"downloadCheckSeconds": "integer(default=0)",
 }
 
 DEFAULTS = {
@@ -636,6 +667,9 @@ DEFAULTS = {
 	"askCommitMessage": False,
 	"uploadProgressBeep": True,
 	"downloadFolder": "",
+	"autoUpdate": True,
+	"downloadSort": "most",
+	"downloadCheckSeconds": 0,
 }
 
 # Seconds offered in the settings panel for background notification checks. 15 and 30 seconds are the
@@ -844,6 +878,11 @@ def _remember_rate_limit(headers):
 		pass
 
 
+# Seconds to wait for a connection, and then for the answer. A dead connection is given up on quickly, so the
+# person hears the reason soon, while a slow but working answer still has time to arrive.
+CONNECT_TIMEOUT = 8
+
+
 def gh(
 	method, url, params=None, body=None, accept=None, auth=True, timeout=30,
 	stream=False, binary=False, data=None, headers=None, retries=None,
@@ -863,14 +902,17 @@ def gh(
 		request_headers.update(headers)
 	attempts = (2 if method in ("GET", "HEAD") else 0) if retries is None else retries
 	response = None
+	slow = 0
+	wait = (min(CONNECT_TIMEOUT, timeout), timeout) if isinstance(timeout, (int, float)) else timeout
 	for attempt in range(attempts + 1):
 		try:
 			response = get_session().request(
 				method, url, headers=request_headers, params=params,
-				json=body if data is None else None, data=data, timeout=timeout, stream=stream,
+				json=body if data is None else None, data=data, timeout=wait, stream=stream,
 			)
 		except requests.exceptions.Timeout:
-			if attempt < attempts:
+			slow += 1
+			if attempt < attempts and slow < 2:
 				time.sleep(0.6 * (attempt + 1))
 				continue
 			return Result(0, "Timed out", {})
@@ -879,6 +921,10 @@ def gh(
 				time.sleep(0.6 * (attempt + 1))
 				continue
 			return Result(0, str(e), {})
+		except Exception as e:
+			# For example a token with a character that cannot be sent. This is not a network problem.
+			log.error("GitHub for NVDA: the request could not be sent", exc_info=True)
+			return Result(-9, f"{type(e).__name__}: {e}", {})
 		if response.status_code in _RETRY_STATUS and attempt < attempts:
 			response.close()
 			time.sleep(0.6 * (attempt + 1))
@@ -912,18 +958,40 @@ def gh_paged(url, params=None, max_items=1000, per_page=100, unwrap=None):
 	first = True
 	last = None
 	truncated = False
-	while next_url:
-		res = gh("GET", next_url, params=params if first else None)
-		first = False
-		if not res.ok:
-			return res
+
+	def add(res):
 		if isinstance(res.data, dict):
 			items.extend(res.data.get(unwrap or "items", []))
 		elif isinstance(res.data, list):
 			items.extend(res.data)
+
+	while next_url:
+		res = gh("GET", next_url, params=params if first else None)
+		if not res.ok:
+			return res
+		add(res)
 		last = res
 		link = (res.headers or {}).get("Link", "")
 		next_url = parse_link_header(link).get("next")
+		if first and next_url:
+			# GitHub says how many pages there are, so ask for all the others at the same time.
+			total = last_page(res.headers)
+			size = int(params.get("per_page") or per_page)
+			wanted = min(total or 0, -(-max_items // size))
+			if wanted > 2:
+				rest = run_parallel([
+					(lambda n=n: gh("GET", url, params=dict(params, page=n))) for n in range(2, wanted + 1)
+				], limit=3)
+				for result in rest:
+					if not isinstance(result, Result) or not result.ok:
+						return result if isinstance(result, Result) else Result(-9, str(result), {})
+					add(result)
+					last = result
+				if total and total > wanted:
+					truncated = True
+				next_url = None
+				break
+		first = False
 		if next_url and len(items) >= max_items:
 			truncated = True
 			break
@@ -975,7 +1043,7 @@ class FilteredPager:
 # Who am I
 # ----------------------------------------------------------------------
 
-_identity = {"login": ""}
+_identity = {"login": "", "problem": ""}
 
 
 def current_login():
@@ -985,11 +1053,20 @@ def current_login():
 	res = gh("GET", "/user")
 	if res.ok and isinstance(res.data, dict):
 		_identity["login"] = res.data.get("login", "") or ""
+		_identity["problem"] = ""
+	else:
+		_identity["problem"] = res.message if has_token() else _("No token is set. Set your GitHub token in NVDA Settings under GitHub for NVDA.")
 	return _identity["login"]
+
+
+def login_problem():
+	"""Why the last attempt to learn the token owner's name failed (empty when it did not)."""
+	return _identity.get("problem", "")
 
 
 def forget_identity():
 	_identity["login"] = ""
+	_identity["problem"] = ""
 
 
 # ----------------------------------------------------------------------
@@ -1025,15 +1102,58 @@ def say(message):
 		log.debugWarning("GitHub for NVDA: say() failed", exc_info=True)
 
 
+def report_problem(error):
+	"""A bug inside the add-on: write it to the NVDA log and tell the person what happened, so that
+	an action never just does nothing. A window that was closed meanwhile is harmless and stays quiet."""
+	if isinstance(error, RuntimeError) and "deleted" in str(error).lower():
+		return
+	log.error("GitHub for NVDA: an action failed", exc_info=(type(error), error, error.__traceback__))
+	say(Result(-9, f"{type(error).__name__}: {error}", {}).message)
+
+
+def safe(handler):
+	"""Wrap a button, menu or key handler so that an error in it is reported instead of being silent."""
+
+	def wrapper(*args, **kwargs):
+		try:
+			return handler(*args, **kwargs)
+		except Exception as e:
+			report_problem(e)
+
+	return wrapper
+
+
 def _deliver(callback, *args):
 	try:
 		callback(*args)
-	except RuntimeError as e:
-		# The window was closed while the request was running: harmless.
-		if "deleted" not in str(e).lower():
-			log.error("GitHub for NVDA: callback failed", exc_info=True)
-	except Exception:
-		log.error("GitHub for NVDA: callback failed", exc_info=True)
+	except Exception as e:
+		report_problem(e)
+
+
+def run_parallel(jobs, limit=5):
+	"""Run several zero-argument functions at the same time and return their results in the same order.
+
+	Blocks, so call it from a worker. It uses its own threads, so it can never wait for a full worker pool.
+	A function that raises gives a Result with code -1 for its place."""
+	jobs = list(jobs)
+	results = [None] * len(jobs)
+	if not jobs:
+		return results
+
+	def call(index):
+		_bulk.on = True
+		try:
+			results[index] = jobs[index]()
+		except Exception as e:
+			log.error("GitHub for NVDA: a parallel request failed", exc_info=True)
+			results[index] = Result(-9, f"{type(e).__name__}: {e}", {})
+
+	if len(jobs) == 1:
+		call(0)
+		return results
+	with ThreadPoolExecutor(max_workers=min(limit, len(jobs)), thread_name_prefix="githubForNVDAparallel") as pool:
+		list(pool.map(call, range(len(jobs))))
+	return results
 
 
 def run_async(func, callback=None):
@@ -1044,7 +1164,7 @@ def run_async(func, callback=None):
 			result = func()
 		except Exception as e:
 			log.error("GitHub for NVDA: background task failed", exc_info=True)
-			result = Result(0, str(e), {})
+			result = Result(-9, f"{type(e).__name__}: {e}", {})
 		if callback:
 			wx.CallAfter(_deliver, callback, result)
 
@@ -1079,7 +1199,15 @@ def ask_yes_no(parent, message, title=None):
 def open_url(url):
 	"""Open a web address in the default browser. Only http(s) is allowed."""
 	if url and str(url).lower().startswith(("https://", "http://")):
-		webbrowser.open(url)
+		try:
+			opened = webbrowser.open(url)
+		except Exception as e:
+			log.error("GitHub for NVDA: could not open the browser", exc_info=True)
+			say(_("Could not open your browser: {error}").format(error=e))
+			return
+		if opened is False:
+			say(_("Could not open your browser. Copy the link and open it yourself."))
+			return
 		say(_("Opening in your browser"))
 	else:
 		say(_("There is no web address to open."))
@@ -1258,7 +1386,7 @@ class AccessibleDialog(wx.Dialog):
 			else:
 				action = None
 			if action:
-				action()
+				safe(action)()
 				return
 		event.Skip()
 
@@ -1324,7 +1452,7 @@ class AccessibleDialog(wx.Dialog):
 
 	def add_button(self, row, label, handler, flags=wx.ALL, border=3):
 		button = wx.Button(self, label=label)
-		button.Bind(wx.EVT_BUTTON, handler)
+		button.Bind(wx.EVT_BUTTON, safe(handler))
 		row.Add(button, 0, flags, border)
 		return button
 
@@ -1363,7 +1491,7 @@ class AccessibleDialog(wx.Dialog):
 				menu.AppendSubMenu(self._build_menu(entry[1]), label)
 				continue
 			item = menu.Append(wx.ID_ANY, label)
-			menu.Bind(wx.EVT_MENU, lambda e, h=entry[1]: wx.CallAfter(h), item)
+			menu.Bind(wx.EVT_MENU, lambda e, h=safe(entry[1]): wx.CallAfter(h), item)
 		return menu
 
 
@@ -1584,7 +1712,7 @@ def run_with_progress(parent, title, first_text, work, done):
 	show_modal(dialog)
 	res = box.get("result")
 	if res is None:
-		res = Result(0, _("The upload was interrupted."), {})
+		res = Result(-2, _("The upload was interrupted."), {})
 	if getattr(parent, "alive", True):
 		done(res)
 
@@ -1639,7 +1767,7 @@ def fetch_every_page(fetch, selections, limit=ALL_ITEMS_LIMIT):
 
 	Stops after `limit` items. The returned headers contain "X-Truncated": "1" when the list was cut short,
 	either by the limit or because a later page could not be loaded."""
-	items, page, truncated = [], 1, False
+	items, page, truncated, problem = [], 1, False, ""
 	_bulk.on = True
 	try:
 		while True:
@@ -1647,6 +1775,7 @@ def fetch_every_page(fetch, selections, limit=ALL_ITEMS_LIMIT):
 			if not isinstance(res, Result) or not res.ok:
 				if items:
 					truncated = True
+					problem = res.message if isinstance(res, Result) else ""
 					break
 				return res
 			data = res.data if isinstance(res.data, list) else []
@@ -1656,10 +1785,34 @@ def fetch_every_page(fetch, selections, limit=ALL_ITEMS_LIMIT):
 			if len(items) >= limit or page >= 200:
 				truncated = True
 				break
+			if page == 1 and not getattr(fetch, "sequential", False):
+				# GitHub says how many pages there are: ask for all the others at the same time, which is much
+				# faster than one after the other (a long followers or stars list used to take many round trips).
+				total = last_page(res.headers)
+				wanted = min(total or 0, 200, -(-limit // max(1, len(data))))
+				if wanted > 2:
+					numbers = list(range(2, wanted + 1))
+					rest = run_parallel([(lambda n=n: fetch(n, selections)) for n in numbers], limit=3)
+					for number, result in zip(numbers, rest):
+						if not isinstance(result, Result) or not result.ok:
+							# GitHub may refuse a burst of requests: ask again for this page, alone.
+							time.sleep(1.0)
+							result = fetch(number, selections)
+						if not isinstance(result, Result) or not result.ok:
+							truncated = True  # still failing: show what arrived and say why it is incomplete
+							problem = result.message if isinstance(result, Result) else ""
+							break
+						items.extend(result.data if isinstance(result.data, list) else [])
+					if total and total > wanted:
+						truncated = True
+					break
 			page += 1
 	finally:
 		_bulk.on = False
-	return Result(200, items[:limit], {"X-Truncated": "1"} if truncated else {})
+	extra = {"X-Truncated": "1"} if truncated else {}
+	if problem:
+		extra["X-Problem"] = problem
+	return Result(200, items[:limit], extra)
 
 
 class PagedListDialog(AccessibleDialog):
@@ -1854,7 +2007,14 @@ class PagedListDialog(AccessibleDialog):
 			if request != self._request:
 				return  # a newer request has replaced this one
 			if not isinstance(res, Result) or not res.ok:
-				ui.message(res.message if isinstance(res, Result) else _("Could not load the list."))
+				# Say what went wrong in a message box (NVDA reads it) so a list that could not load is never silently empty.
+				problem = res.message if isinstance(res, Result) else _("Could not load the list.")
+				ui.message(problem)
+				inform(self, problem, self.GetTitle())
+				try:
+					self.listbox.SetFocus()
+				except Exception:
+					log.debugWarning("GitHub for NVDA: could not focus the list", exc_info=True)
 				return
 			self.items = res.data if isinstance(res.data, list) else []
 			self.items = self._without_forgotten(self.items)
@@ -1865,6 +2025,8 @@ class PagedListDialog(AccessibleDialog):
 				text = _("{count} items").format(count=len(self.items))
 				if (res.headers or {}).get("X-Truncated"):
 					text += ". " + _("Not every item could be loaded. Open the list in your browser to see the rest.")
+					if (res.headers or {}).get("X-Problem"):
+						text += " " + _("Reason: {reason}").format(reason=res.headers["X-Problem"])
 				ui.message(text)
 				if not keep_focus:
 					self.listbox.SetFocus()
@@ -1922,15 +2084,12 @@ def whats_new_text():
 This window opens the first time you open GitHub for NVDA after it is installed or updated, and the main menu opens right after you close it. Press Tab to reach the buttons. "Don't show again" hides this window until the next update. OK closes it for now, so it opens again the next time. Either way the main menu opens next. You can read this again whenever you like: use the command "Opens the What's New page" in NVDA menu, Preferences, Input gestures, GitHub for NVDA.
 
 
-REPOSITORY INFORMATION
+NEW IN THIS UPDATE
 
-- The information at the top of the repository window is now one fact per line, with a blank line after the name and the description: Owner/Name, description, visibility, Default branch, Stars, Forks, Open issues and pull requests, Language, License, Topics, Last updated (for example 2026 / 11 / 06) and Your access.
-- "Your access" now shows your real role on the repository: admin, maintain, write, triage or read.
-
-ACCESS
-
-- What you can do now follows your role on the repository, not only whether you own it. With write, maintain or admin access you get More Options (create, upload, rename, delete, branches), editing files and the README, and releases. Maintain and admin also edit the description, website address and topics. Only admin renames, deletes, archives, changes the default branch or the visibility. With read or triage access you can read, star, fork, and open or comment on issues and pull requests; GitHub itself decides what triage may manage.
-
+- Download Counts, in the main menu, shows how often the release files of the repositories you add have been downloaded, with a details window and a Copy Details button.
+- The add-on can check GitHub for its own updates when NVDA starts. The check box and the Check for updates button are in NVDA Settings, GitHub for NVDA, together with the Download Counts options.
+- Delete Release now removes the release and its tag. The tag of a draft release is left alone.
+- When an issue template adds a label and you do not have write access, you are offered the form on GitHub, so that the label is not lost.
 
 Thank you for using GitHub for NVDA. Questions and bug reports: Mahadeesh18@gmail.com or https://github.com/Mahadeesh18/githubForNVDA"""
 	)

@@ -51,6 +51,7 @@ from .core import (
 	prompt_text,
 	Result,
 	run_async,
+	run_parallel,
 	run_with_progress,
 	safe_filename,
 	say,
@@ -190,7 +191,7 @@ def tree_items(full, ref, path):
 	if not res.ok or not isinstance(res.data, dict):
 		return res
 	if res.data.get("truncated"):
-		return Result(0, "This repository is too large to list in one request.", {})
+		return Result(-2, _("This repository is too large for GitHub to list in one request, so this cannot be done here."), {})
 	prefix = path.strip("/")
 	items = [
 		e for e in res.data.get("tree", [])
@@ -258,7 +259,7 @@ def download_file(url, name, accept=None, params=None, done=None):
 						say(_("{percent} percent").format(percent=next_mark))
 						next_mark += 25
 		except Exception as e:
-			return Result(0, str(e), {})
+			return Result(-2, _("The file could not be saved: {error}").format(error=e), {})
 		finally:
 			response.close()
 		return Result(200, destination, {})
@@ -302,9 +303,9 @@ def _save_bookmarks(items):
 			json.dump(items, f, indent=1)
 		os.replace(temporary, _bookmarks_path())
 		return True
-	except OSError:
+	except OSError as e:
 		log.error("GitHub for NVDA: could not save bookmarks", exc_info=True)
-		ui.message(_("Could not save bookmarks."))
+		ui.message(_("Could not save bookmarks: {reason}").format(reason=e.strerror or e))
 		return False
 
 
@@ -540,79 +541,102 @@ def copy_download_link(parent, release):
 	copy_to_clipboard(assets[index]["browser_download_url"], _("Download link copied."))
 
 
-def _add_files_controls(dialog, sizer):
-	"""The "Add Files" part of the New Release window, like "Attach binaries" on the GitHub website.
+def make_add_files_controls(
+	list_label, chooser_title, too_big_text, max_bytes, wrap_label=0, relayout=True,
+):
+	"""Build the "Add Files" part of a window (New Release, New Issue), like "Attach binaries" on the GitHub website.
 
 	Only the Add Files button is shown while no file is chosen. The list of chosen files and the
-	Remove Selected File button appear after the first file is added and go away when it is empty."""
-	label = wx.StaticText(dialog, label=_("Files to attach to the release:"))
-	sizer.Add(label, 0, wx.LEFT | wx.TOP, PAD)
-	listbox = wx.ListBox(dialog, size=(-1, 90))
-	sizer.Add(listbox, 0, wx.EXPAND | wx.ALL, PAD)
-	row = wx.BoxSizer(wx.HORIZONTAL)
-	add_button = wx.Button(dialog, label=_("&Add Files..."))
-	remove_button = wx.Button(dialog, label=_("Remove &Selected File"))
-	row.Add(add_button, 0, wx.ALL, 3)
-	row.Add(remove_button, 0, wx.ALL, 3)
-	sizer.Add(row, 0)
+	Remove Selected File button appear after the first file is added and go away when it is empty.
+	The chosen paths are kept in dialog.files. too_big_text needs a {name} place. relayout=False is for a
+	window that already has its own fixed size and its own access keys (the issue form)."""
 
-	def show_state():
-		has_files = bool(dialog.files)
-		label.Show(has_files)
-		listbox.Show(has_files)
-		remove_button.Show(has_files)
-		row.Layout()
-		sizer.Layout()
-		apply_access_keys(dialog)  # the shown buttons must not share an Alt+letter with other controls
-		dialog.Fit()
-		dialog.Layout()
+	def build(dialog, sizer):
+		label = wx.StaticText(dialog, label=list_label)
+		if wrap_label:
+			label.Wrap(wrap_label)
+		sizer.Add(label, 0, wx.LEFT | wx.TOP, PAD)
+		listbox = wx.ListBox(dialog, size=(-1, 90))
+		sizer.Add(listbox, 0, wx.EXPAND | wx.ALL, PAD)
+		row = wx.BoxSizer(wx.HORIZONTAL)
+		add_button = wx.Button(dialog, label=_("&Add Files..."))
+		remove_button = wx.Button(dialog, label=_("Remove &Selected File"))
+		row.Add(add_button, 0, wx.ALL, 3)
+		row.Add(remove_button, 0, wx.ALL, 3)
+		sizer.Add(row, 0)
 
-	def refresh():
-		listbox.Set([f"{os.path.basename(p)} ({format_size(os.path.getsize(p))})" if os.path.isfile(p) else os.path.basename(p) for p in dialog.files])
-		if dialog.files:
-			listbox.SetSelection(len(dialog.files) - 1)
-		show_state()
+		def show_state():
+			has_files = bool(dialog.files)
+			label.Show(has_files)
+			listbox.Show(has_files)
+			remove_button.Show(has_files)
+			row.Layout()
+			sizer.Layout()
+			if relayout:
+				apply_access_keys(dialog)  # the shown buttons must not share an Alt+letter with other controls
+				dialog.Fit()
+			dialog.Layout()
 
-	def add(event):
-		chooser = wx.FileDialog(
-			dialog, _("Choose files to add to the release"), style=wx.FD_OPEN | wx.FD_MULTIPLE | wx.FD_FILE_MUST_EXIST
-		)
-		try:
-			if chooser.ShowModal() != wx.ID_OK:
+		def refresh():
+			listbox.Set([
+				f"{os.path.basename(p)} ({format_size(os.path.getsize(p))})" if os.path.isfile(p) else os.path.basename(p)
+				for p in dialog.files
+			])
+			if dialog.files:
+				listbox.SetSelection(len(dialog.files) - 1)
+			show_state()
+
+		def add(event):
+			chooser = wx.FileDialog(
+				dialog, chooser_title, style=wx.FD_OPEN | wx.FD_MULTIPLE | wx.FD_FILE_MUST_EXIST
+			)
+			try:
+				if chooser.ShowModal() != wx.ID_OK:
+					return
+				paths = chooser.GetPaths()
+			finally:
+				chooser.Destroy()
+			added = 0
+			for path in paths:
+				if not os.path.isfile(path) or path in dialog.files:
+					continue
+				if os.path.getsize(path) > max_bytes:
+					ui.message(too_big_text.format(name=os.path.basename(path)))
+					continue
+				dialog.files.append(path)
+				added += 1
+			refresh()
+			if added == 1:
+				ui.message(_("1 file added. {total} in the list.").format(total=len(dialog.files)))
+			else:
+				ui.message(_("{count} files added. {total} in the list.").format(count=added, total=len(dialog.files)))
+
+		def remove(event):
+			index = listbox.GetSelection()
+			if index == wx.NOT_FOUND or index >= len(dialog.files):
+				ui.message(_("Select a file first."))
 				return
-			paths = chooser.GetPaths()
-		finally:
-			chooser.Destroy()
-		added = 0
-		for path in paths:
-			if not os.path.isfile(path) or path in dialog.files:
-				continue
-			if os.path.getsize(path) > MAX_RELEASE_FILE_BYTES:
-				ui.message(_("{name} is larger than 2 GB, so GitHub does not accept it.").format(name=os.path.basename(path)))
-				continue
-			dialog.files.append(path)
-			added += 1
-		refresh()
-		ui.message(_("{count} files added. {total} in the list.").format(count=added, total=len(dialog.files)))
+			name = os.path.basename(dialog.files.pop(index))
+			refresh()
+			if dialog.files:
+				listbox.SetFocus()
+			else:
+				add_button.SetFocus()  # nothing left to remove: go back to the only button that is left
+			ui.message(_("{name} removed.").format(name=name))
 
-	def remove(event):
-		index = listbox.GetSelection()
-		if index == wx.NOT_FOUND or index >= len(dialog.files):
-			ui.message(_("Select a file first."))
-			return
-		name = os.path.basename(dialog.files.pop(index))
-		refresh()
-		if dialog.files:
-			listbox.SetFocus()
-		else:
-			add_button.SetFocus()  # nothing left to remove: go back to the only button that is left
-		ui.message(_("{name} removed.").format(name=name))
+		add_button.Bind(wx.EVT_BUTTON, add)
+		remove_button.Bind(wx.EVT_BUTTON, remove)
+		label.Hide()
+		listbox.Hide()
+		remove_button.Hide()
 
-	add_button.Bind(wx.EVT_BUTTON, add)
-	remove_button.Bind(wx.EVT_BUTTON, remove)
-	label.Hide()
-	listbox.Hide()
-	remove_button.Hide()
+	return build
+
+
+_add_files_controls = make_add_files_controls(
+	_("Files to attach to the release:"), _("Choose files to add to the release"),
+	_("{name} is larger than 2 GB, so GitHub does not accept it."), MAX_RELEASE_FILE_BYTES,
+)
 
 
 def upload_release_files(full, release, files, progress=None, cancel=None):
@@ -746,8 +770,8 @@ def show_releases(parent, full, can_write=False, branch=""):
 	def delete(dlg, r):
 		if not confirm_typed(
 			dlg, _("Delete Release"),
-			_("This deletes the release {name}. The tag stays in the repository.").format(
-				name=r.get("name") or r.get("tag_name")
+			_("This permanently deletes the release {name}, its files and its tag {tag} from GitHub.").format(
+				name=r.get("name") or r.get("tag_name"), tag=r.get("tag_name")
 			),
 			"DELETE",
 		):
@@ -755,14 +779,30 @@ def show_releases(parent, full, can_write=False, branch=""):
 			return
 
 		def done(res):
-			if res.ok:
-				ui.message(_("Release deleted."))
-				dlg.forget(r)
-				dlg.reload()
-			else:
+			if not res.ok:
 				ui.message(_("Could not delete the release.") + " " + res.message)
+				return
+			release, tag = res.data
+			# 404 or 422: there is no such tag (a draft release has none), so nothing is left behind.
+			if tag.ok or tag.code in (404, 422):
+				ui.message(_("Release and tag deleted."))
+			else:
+				ui.message(_("Release deleted, but its tag could not be deleted.") + " " + tag.message)
+			dlg.forget(r)
+			dlg.reload()
 
-		run_async(lambda: gh("DELETE", f"/repos/{full}/releases/{r['id']}"), done)
+		def work():
+			release = gh("DELETE", f"/repos/{full}/releases/{r['id']}")
+			if not release.ok:
+				return release
+			# A draft's tag name may belong to another tag that existed before, so leave it alone.
+			if r.get("draft"):
+				tag = Result(404, None, {})
+			else:
+				tag = gh("DELETE", f"/repos/{full}/git/refs/tags/{quote(r['tag_name'])}")
+			return Result(release.code, (release, tag), release.headers)
+
+		run_async(work, done)
 
 	actions = [
 		(_("&View Release"), view),
@@ -1311,7 +1351,7 @@ class ItemActions:
 						inside = entry["name"] + item["path"][len(root):]
 						archive.writestr(inside, blob.data)
 			except Exception as e:
-				return Result(0, str(e), {})
+				return Result(-2, _("The ZIP file could not be saved: {error}").format(error=e), {})
 			return Result(200, (destination, len(items) - failed, failed), {})
 
 		def done(res):
@@ -2273,6 +2313,7 @@ class RepoBrowserDialog(AccessibleDialog):
 		show_user_list(
 			self, "", "stargazers", _("People who starred {repo}").format(repo=self.full),
 			url=f"/repos/{self.full}/stargazers", empty=_("Nobody has starred this repository yet."),
+			expected=int(self.repo.get("stargazers_count", 0) or 0),
 		)
 
 	# --- menus --------------------------------------------------------------
@@ -2494,6 +2535,7 @@ def show_repo_list(parent, title, url, params=None, empty=None, unwrap_items=Fal
 	# into Unstar (and back) for the selected repository. This works for any repository, including the
 	# ones that belong to an organization.
 	stars = {}
+	problems = {}  # why a star check failed, so the person hears the reason
 
 	def star_label(repo):
 		if repo is not None and stars.get(repo["full_name"].lower()):
@@ -2503,9 +2545,11 @@ def show_repo_list(parent, title, url, params=None, empty=None, unwrap_items=Fal
 	def check_star(full):
 		key = full.lower()
 		if key not in stars:
-			code = gh("GET", f"/user/starred/{full}").code
-			if code in (204, 404):
-				stars[key] = code == 204
+			checked = gh("GET", f"/user/starred/{full}")
+			if checked.code in (204, 404):
+				stars[key] = checked.code == 204
+			else:
+				problems[key] = checked.message
 		return stars.get(key)
 
 	def on_select(dlg, repo):
@@ -2532,7 +2576,7 @@ def show_repo_list(parent, title, url, params=None, empty=None, unwrap_items=Fal
 				return
 			res, was_starred = outcome
 			if was_starred is None:
-				ui.message(_("Could not check whether you starred {name}.").format(name=full))
+				ui.message(_("Could not check whether you starred {name}.").format(name=full) + " " + problems.get(full.lower(), ""))
 			elif res.code == 204:
 				stars[full.lower()] = not was_starred
 				ui.message(_("Unstarred") if was_starred else _("Starred"))
@@ -2744,8 +2788,13 @@ class MyReposDialog(AccessibleDialog):
 			ui.message(_("Fetching repositories..."))
 
 		def work():
-			me = gh("GET", "/user")
-			repos = gh_paged("/user/repos", {"sort": "updated", "affiliation": "owner,collaborator,organization_member"}, max_items=3000)
+			# Who I am and the repositories are asked for at the same time.
+			me, repos = run_parallel([
+				lambda: gh("GET", "/user"),
+				lambda: gh_paged("/user/repos", {"sort": "updated", "affiliation": "owner,collaborator,organization_member"}, max_items=3000),
+			])
+			if not isinstance(repos, Result):
+				return Result(-9, "The repository list could not be read", {})
 			return Result(200, (me, repos), {})
 
 		def done(res):

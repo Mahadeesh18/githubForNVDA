@@ -36,6 +36,7 @@ from .core import (
 	PagedListDialog,
 	prompt_text,
 	Result,
+	run_parallel,
 	show_modal,
 	TextViewDialog,
 )
@@ -106,7 +107,7 @@ def profile_query(fields, login="", own=True):
 	else:
 		res = graphql("query($login: String!) { user(login: $login) { " + fields + " } }", {"login": login})
 		key = "user"
-	if not res.ok:
+	if not res.ok or not isinstance(res.data, dict):
 		return res
 	return Result(200, res.data.get(key) or {}, res.headers)
 
@@ -1000,13 +1001,62 @@ def user_text(u, extras=None, starred=None):
 	return "\n".join(f"{k}: {v}" for k, v in rows)
 
 
-def show_user_list(parent, username, kind, title, url=None, empty=None):
-	"""Followers or following of a user, or (with url) any list of users such as the people who starred a repository."""
+_STARGAZERS_QUERY = """
+query($owner: String!, $name: String!, $after: String) {
+  repository(owner: $owner, name: $name) {
+    stargazers(first: 100, after: $after, orderBy: {field: STARRED_AT, direction: DESC}) {
+      nodes { login url }
+      pageInfo { hasNextPage endCursor }
+    }
+  }
+}
+"""
+
+
+def stargazers_via_graphql(full_name, limit=2000):
+	"""Blocking. Everybody who starred owner/name, read through GraphQL. Result data is a list of users."""
+	owner, _slash, name = full_name.partition("/")
+	people, cursor = [], None
+	while len(people) < limit:
+		res = graphql(_STARGAZERS_QUERY, {"owner": owner, "name": name, "after": cursor})
+		if not res.ok:
+			return res
+		block = ((res.data.get("repository") or {}).get("stargazers")) or {}
+		for node in block.get("nodes") or []:
+			if node and node.get("login"):
+				people.append({"login": node["login"], "html_url": node.get("url") or f"https://github.com/{node['login']}"})
+		info = block.get("pageInfo") or {}
+		if not info.get("hasNextPage"):
+			break
+		cursor = info.get("endCursor")
+	return Result(200, people, {})
+
+
+def show_user_list(parent, username, kind, title, url=None, empty=None, expected=0):
+	"""Followers or following of a user, or (with url) any list of users such as the people who starred a repository.
+
+	expected: how many people GitHub says are in the list (for example a repository's star count). When the
+	list comes back empty although people are expected, it is requested once more so a hiccup never hides it."""
 	from .repos import show_repo_list
 	path = url or f"/users/{q(username)}/{kind}"
 
 	def fetch(page, selections):
-		return gh("GET", path, params={"per_page": items_per_page(), "page": page})
+		res = gh("GET", path, params={"per_page": items_per_page(), "page": page})
+		if page == 1 and expected and res.ok and isinstance(res.data, list) and not res.data:
+			res = gh("GET", path, params={"per_page": items_per_page(), "page": 1})
+		if page == 1 and url and url.endswith("/stargazers") and (
+			not res.ok or (expected and isinstance(res.data, list) and not res.data)
+		):
+			# The list of people who starred a repository did not come back from the usual address (for
+			# example for somebody else's repository): ask GitHub's other interface for the same list.
+			backup = stargazers_via_graphql(url[len("/repos/"):-len("/stargazers")])
+			if backup.ok and backup.data:
+				return Result(200, backup.data, {})
+		if res.ok and isinstance(res.data, list):
+			# Keep only real users (GitHub can return null for a deleted account).
+			people = [u for u in res.data if isinstance(u, dict) and u.get("login")]
+			return Result(res.code, people, res.headers)
+		return res
 
 	def repos(dlg, u):
 		show_repo_list(dlg, _("{name}'s repositories").format(name=u["login"]), f"/users/{q(u['login'])}/repos", {"sort": "updated"})
@@ -1130,16 +1180,27 @@ class UserDialog(AccessibleDialog):
 		ui.message(_("Loading profile..."))
 
 		def work():
-			res = gh("GET", f"/users/{q(self.login)}")
-			if res.ok and res.data.get("type") == "User":
-				self.extras = load_extras(self.login, "", own=False)
-				stars = gh("GET", f"/users/{q(self.login)}/starred", params={"per_page": 1})
-				if stars.ok and isinstance(stars.data, list):
+			# Everything the profile shows is asked for at the same time instead of one thing after another.
+			jobs = [
+				lambda: gh("GET", f"/users/{q(self.login)}"),
+				lambda: load_extras(self.login, "", own=False),
+				lambda: gh("GET", f"/users/{q(self.login)}/starred", params={"per_page": 1}),
+			]
+			if has_token():
+				jobs += [current_login, lambda: gh("GET", f"/user/following/{q(self.login)}")]
+			results = run_parallel(jobs)
+			res = results[0]
+			if not isinstance(res, Result):
+				return Result(-9, "The profile could not be read", {})
+			if res.ok and isinstance(res.data, dict) and res.data.get("type") == "User":
+				self.extras = results[1] if isinstance(results[1], dict) else None
+				stars = results[2]
+				if isinstance(stars, Result) and stars.ok and isinstance(stars.data, list):
 					self.starred = last_page(stars.headers, len(stars.data))
-				if has_token():
-					self.is_me = current_login().lower() == self.login.lower()
-					if not self.is_me:
-						code = gh("GET", f"/user/following/{q(self.login)}").code
+				if has_token() and len(results) > 4:
+					self.is_me = str(results[3] or "").lower() == self.login.lower()
+					if not self.is_me and isinstance(results[4], Result):
+						code = results[4].code
 						self.following = (code == 204) if code in (204, 404) else None
 			return res
 

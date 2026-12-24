@@ -38,6 +38,15 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 		self._monitor = monitor
 		monitor.start()
 		self._addPreferencesMenuItem()
+		from .downloads import watcher
+		watcher.wake.clear()
+		watcher.stopping = False
+		watcher.start()
+		self._updateTimer = wx.CallLater(3000, self._startupUpdateCheck)
+
+	def _startupUpdateCheck(self):
+		from .updater import check_on_startup
+		check_on_startup()
 
 	def _addPreferencesMenuItem(self):
 		"""NVDA menu, Preferences, GitHub for NVDA: opens the add-on's main menu."""
@@ -68,6 +77,9 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 		try:
 			self._removePreferencesMenuItem()
 			self._monitor.stop()
+			self._updateTimer.Stop()
+			from .downloads import watcher
+			watcher.stop()
 			if self._panel in NVDASettingsDialog.categoryClasses:
 				NVDASettingsDialog.categoryClasses.remove(self._panel)
 			shutdown()

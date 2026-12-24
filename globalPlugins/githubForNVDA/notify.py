@@ -202,7 +202,9 @@ def show_notifications(parent):
 				ui.message(_("Could not mute it.") + " " + res.message)
 
 		def work():
-			gh("PUT", f"/notifications/threads/{n['id']}/subscription", body={"ignored": True})
+			muted = gh("PUT", f"/notifications/threads/{n['id']}/subscription", body={"ignored": True})
+			if not muted.ok:
+				return muted  # say why it failed instead of claiming it was muted
 			return gh("DELETE", f"/notifications/threads/{n['id']}")
 
 		dlg.run(work, done)
@@ -644,6 +646,43 @@ class GitHubSettingsPanel(SettingsPanel):
 		browse = wx.Button(self, label=_("&Browse for folder..."))
 		browse.Bind(wx.EVT_BUTTON, self.onBrowse)
 		helper.addItem(browse)
+		self._makeDownloadControls(helper)
+
+	def _makeDownloadControls(self, helper):
+		"""Download Counts options and add-on updates."""
+		from .downloads import INTERVALS, SORTS
+		self.downloadSort = helper.addLabeledControl(
+			_("Sort download counts by:"), wx.Choice, choices=[label for _key, label in SORTS]
+		)
+		keys = [key for key, _label in SORTS]
+		saved = get_pref("downloadSort")
+		self.downloadSort.SetSelection(keys.index(saved) if saved in keys else 0)
+		self.downloadEvery = helper.addLabeledControl(
+			_("Check download counts in the background every:"), wx.Choice,
+			choices=[label for _seconds, label in INTERVALS],
+		)
+		seconds = [s for s, _label in INTERVALS]
+		current = get_pref("downloadCheckSeconds")
+		self.downloadEvery.SetSelection(seconds.index(current) if current in seconds else 0)
+		self.autoUpdate = helper.addItem(wx.CheckBox(self, label=_("Automatically check for updates on NVDA startup")))
+		self.autoUpdate.SetValue(bool(get_pref("autoUpdate")))
+		update = wx.Button(self, label=_("Check for updates"))
+		update.Bind(wx.EVT_BUTTON, self.onCheckUpdate)
+		helper.addItem(update)
+
+	def onCheckUpdate(self, event):
+		from . import updater
+		ui.message(_("Checking for updates."))
+		updater.check(manual=True)
+
+	def _saveDownloadControls(self):
+		from .downloads import INTERVALS, SORTS, watcher
+		set_pref("downloadSort", SORTS[max(0, self.downloadSort.GetSelection())][0])
+		every = INTERVALS[max(0, self.downloadEvery.GetSelection())][0]
+		if every != get_pref("downloadCheckSeconds"):
+			set_pref("downloadCheckSeconds", every)
+			watcher.wake.set()
+		set_pref("autoUpdate", self.autoUpdate.GetValue())
 
 	def _soundChoice(self):
 		return SOUND_CHOICES[max(0, self.sound.GetSelection())][0]
@@ -825,6 +864,7 @@ class GitHubSettingsPanel(SettingsPanel):
 		set_pref("askCommitMessage", self.askCommit.GetValue())
 		set_pref("uploadProgressBeep", self.uploadBeep.GetValue())
 		set_pref("downloadFolder", self.folder.GetValue().strip())
+		self._saveDownloadControls()
 		monitor.start()
 
 
@@ -1135,7 +1175,7 @@ def show_gists(parent):
 
 		def done(res):
 			if res.ok:
-				copy_to_clipboard(res.data.get("html_url", ""), _("Gist created. Link copied to the clipboard."))
+				copy_to_clipboard(res.data.get("html_url", "") if isinstance(res.data, dict) else "", _("Gist created. Link copied to the clipboard."))
 				dlg.load(1)
 			else:
 				ui.message(_("Could not create the gist.") + " " + res.message)
@@ -1146,7 +1186,7 @@ def show_gists(parent):
 		ui.message(_("Loading gist..."))
 
 		def loaded(res):
-			if not res.ok:
+			if not res.ok or not isinstance(res.data, dict):
 				ui.message(_("Could not load the gist.") + " " + res.message)
 				return
 			files = res.data.get("files") or {}
@@ -1293,6 +1333,8 @@ class MainMenuDialog(AccessibleDialog):
 			(_("Bookmarked Repositories"), lambda: show_bookmarks(self)),
 			(_("GitHub Status"), lambda: show_status(self)),
 		]
+		from .downloads import show_downloads
+		entries.append((_("Download Counts"), lambda: show_downloads(self)))
 		docs = user_guide_path()
 		if docs:
 			entries.append((_("User Guide in Browser"), lambda: os.startfile(docs) if hasattr(os, "startfile") else None))

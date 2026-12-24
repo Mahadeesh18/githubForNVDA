@@ -6,11 +6,14 @@
 """Issues, pull requests and GitHub Actions: conversation window, lists, My Work and workflow runs."""
 
 import addonHandler
+import html
 import io
 import json
+import os
 import re
 import ui
 import wx
+from urllib.parse import quote
 import zipfile
 from logHandler import log
 
@@ -31,6 +34,7 @@ from .core import (
 	gh,
 	gh_paged,
 	items_per_page,
+	login_problem,
 	make_label,
 	open_url,
 	PAD,
@@ -38,13 +42,17 @@ from .core import (
 	prompt_text,
 	Result,
 	run_async,
+	run_with_progress,
 	show_modal,
 	split_names,
 	tail,
 	TextViewDialog,
 )
 from .repos import (
+	commit_file,
 	list_branches,
+	make_add_files_controls,
+	permissions,
 	q,
 )
 
@@ -542,30 +550,44 @@ def show_issues(parent, full, can_write=False):
 	def fetch(page, selections):
 		return pager.fetch(page, items_per_page(), key=tuple(selections), params={"state": STATES[selections[0]]})
 
+	fetch.sequential = True  # the pager skips ahead over pull requests, so its pages must be read in order
+
 	def new_issue(dlg, _item):
 		"""Like the GitHub website: look for issue templates, let the user choose one, then fill it in."""
-		from .conversation import choose_issue_input, fetch_templates
+		from .conversation import choose_issue_input, create_issue_with_files, fetch_templates
 		ui.message(_("Looking for issue templates..."))
 
 		def found(res):
 			templates, config = res if isinstance(res, tuple) else ([], {"blank": True, "links": []})
-			values = choose_issue_input(dlg, templates, config)
+			values = choose_issue_input(dlg, templates, config, web_repo=None if can_write else full)
 			if not values:
 				return
-			body = {"title": values["title"], "body": values["body"]}
-			if values["labels"]:
-				body["labels"] = values["labels"]
-			if values["assignees"]:
-				body["assignees"] = values["assignees"]
 
 			def done(result):
-				if result.ok:
-					ui.message(_("Issue #{number} created.").format(number=result.data["number"]))
-					dlg.reload()
-				else:
-					ui.message(_("Could not create the issue.") + " " + result.message)
+				if not isinstance(result, Result) or not isinstance(result.data, tuple):
+					ui.message(_("Could not create the issue.") + " " + getattr(result, "message", ""))
+					return
+				res, text_files, attached, problems = result.data
+				if not res.ok or not isinstance(res.data, dict):
+					ui.message(_("Could not create the issue.") + " " + res.message)
+					return
+				text = _("Issue #{number} created.").format(number=res.data["number"])
+				if text_files:
+					text += " " + _("{count} text files were added to the description.").format(count=len(text_files))
+				if attached:
+					text += " " + _("{count} files were saved in the repository and linked in the issue.").format(count=attached)
+				if problems:
+					text += " " + _("Not attached: {names}").format(names="; ".join(problems[:5]))
+				ui.message(text)
+				dlg.reload()
 
-			dlg.run(lambda: gh("POST", f"/repos/{full}/issues", body=body), done)
+			if values.get("files"):
+				run_with_progress(
+					dlg, _("Creating Issue"), _("Creating the issue..."),
+					lambda post, cancel: create_issue_with_files(full, values, post, cancel), done,
+				)
+			else:
+				dlg.run(lambda: create_issue_with_files(full, values), done)
 
 		dlg.run(lambda: fetch_templates(full), found)
 
@@ -742,7 +764,7 @@ def show_my_work(parent):
 
 	def done(login):
 		if not login:
-			ui.message(_("Could not find your account. Check your token."))
+			ui.message(_("Could not find your account.") + " " + (login_problem() or _("Check your token.")))
 			return
 		views = queries(login)
 		index = ask_choice(parent, _("My Work"), _("What do you want to see?"), [v[0] for v in views])
@@ -1315,11 +1337,11 @@ def _fetch_text(url):
 def fetch_templates(full):
 	"""Blocking. Returns (templates, config) where config is {"blank": bool, "links": [(name, url, about)]}."""
 	templates, config = [], {"blank": True, "links": []}
-	entries, directory = [], ""
+	entries = []
 	for candidate in TEMPLATE_DIRS:
 		res = gh("GET", f"/repos/{full}/contents/{q(candidate, '/')}")
 		if res.ok and isinstance(res.data, list):
-			entries, directory = res.data, candidate
+			entries = res.data
 			break
 	for entry in sorted(entries, key=lambda e: e.get("name", "").lower()):
 		name = entry.get("name", "")
@@ -1356,6 +1378,143 @@ def fetch_templates(full):
 
 
 # ----------------------------------------------------------------------
+# Files for a new issue
+# ----------------------------------------------------------------------
+# The GitHub API has no call that attaches a file to an issue (the website uses a private one). So:
+# - a small plain-text file (a log, a .txt, code) is put into the description in a collapsed block, which
+#   works for everybody;
+# - any other file (a screenshot, a zip, a big log) is saved in the folder issue-attachments/<issue number>
+#   of the repository and linked at the end of the description. That needs write access to the repository.
+
+ISSUE_FILE_MAX_BYTES = 25 * 1024 * 1024  # the limit GitHub gives for a file in an issue
+INLINE_TEXT_MAX_BYTES = 40 * 1024
+ISSUE_BODY_LIMIT = 60000  # GitHub refuses more than 65536 characters
+ATTACHMENT_FOLDER = "issue-attachments"
+IMAGE_EXTENSIONS = (".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp")
+
+
+def issue_files_controls(wrap_label=0, relayout=True):
+	return make_add_files_controls(
+		_("Files to attach to the issue (small text files go into the description, other files are saved in the "
+		  "issue-attachments folder of the repository):"),
+		_("Choose files to attach to the issue"),
+		_("{name} is larger than 25 MB, so GitHub does not accept it in an issue."),
+		ISSUE_FILE_MAX_BYTES, wrap_label=wrap_label, relayout=relayout,
+	)
+
+
+def _inline_text(path):
+	"""The text of a small plain-text file, or None when the file has to be uploaded instead."""
+	try:
+		if os.path.getsize(path) > INLINE_TEXT_MAX_BYTES:
+			return None
+		with open(path, "rb") as handle:
+			raw = handle.read()
+		if b"\x00" in raw:
+			return None
+		return raw.decode("utf-8-sig").replace("\r\n", "\n")
+	except (OSError, UnicodeDecodeError):
+		return None
+
+
+def _fenced(text):
+	"""Put text in a code block whose fence is longer than any run of backticks inside it."""
+	longest = max((len(run) for run in re.findall(r"`+", text)), default=0)
+	fence = "`" * max(3, longest + 1)
+	return f"{fence}\n{text.rstrip(chr(10))}\n{fence}"
+
+
+def _remote_name(name, used):
+	name = re.sub(r'[\x00-\x1f\\/:*?"<>|]', "_", name).strip(" .") or "file"
+	base, extension = os.path.splitext(name)
+	candidate, number = name, 2
+	while candidate.lower() in used:
+		candidate = f"{base} ({number}){extension}"
+		number += 1
+	used.add(candidate.lower())
+	return candidate
+
+
+def create_issue_with_files(full, values, post=None, cancel=None):
+	"""Blocking. Create an issue and take care of its files.
+
+	Returns Result(code, (create result, text file names, number of files attached, problems), headers)."""
+	body_text = (values.get("body") or "").rstrip()
+	inline_names, uploads, problems, sections = [], [], [], []
+	used = len(body_text)
+	for path in values.get("files") or []:
+		name = os.path.basename(path)
+		try:
+			size = os.path.getsize(path)
+		except OSError as e:
+			problems.append(f"{name} ({e.strerror or e})")
+			continue
+		if size > ISSUE_FILE_MAX_BYTES:
+			problems.append(f"{name} ({_('larger than 25 MB')})")
+			continue
+		text = _inline_text(path)
+		if text is not None:
+			block = f"<details><summary>{html.escape(name)}</summary>\n\n{_fenced(text)}\n\n</details>"
+			if used + len(block) + 2 <= ISSUE_BODY_LIMIT:
+				sections.append(block)
+				used += len(block) + 2
+				inline_names.append(name)
+				continue
+		uploads.append(path)
+	full_body = "\n\n".join([part for part in [body_text] + sections if part])
+	payload = {"title": values["title"], "body": full_body}
+	if values.get("labels"):
+		payload["labels"] = values["labels"]
+	if values.get("assignees"):
+		payload["assignees"] = values["assignees"]
+	res = gh("POST", f"/repos/{full}/issues", body=payload)
+	if not res.ok or not isinstance(res.data, dict) or not uploads:
+		return Result(res.code, (res, inline_names, 0, problems), res.headers)
+	number = res.data.get("number")
+	repo = gh("GET", f"/repos/{full}")
+	if repo.ok and isinstance(repo.data, dict):
+		if not permissions(repo.data)[0]:
+			reason = _("you need write access to this repository to save files that are not small text files")
+			problems.extend(f"{os.path.basename(path)} ({reason})" for path in uploads)
+			return Result(res.code, (res, inline_names, 0, problems), res.headers)
+		branch = repo.data.get("default_branch") or None
+	else:
+		branch = None
+	links, used_names = [], set()
+	for position, path in enumerate(uploads, 1):
+		name = os.path.basename(path)
+		if cancel is not None and cancel.is_set():
+			problems.append(_("Upload cancelled before {name}").format(name=name))
+			break
+		if post:
+			post(int((position - 1) / len(uploads) * 90) + 5,
+				_("Uploading {number} of {total}: {name}").format(number=position, total=len(uploads), name=name))
+		remote = _remote_name(name, used_names)
+		try:
+			with open(path, "rb") as handle:
+				data = handle.read()
+		except OSError as e:
+			problems.append(f"{name} ({e.strerror or e})")
+			continue
+		saved = commit_file(full, f"{ATTACHMENT_FOLDER}/{number}/{remote}", branch, f"Attach {remote} to issue #{number}", data)
+		url = ((saved.data or {}).get("content") or {}).get("html_url") if saved.ok and isinstance(saved.data, dict) else None
+		if not url:
+			problems.append(f"{name} ({saved.message if not saved.ok else _('GitHub gave no link')})")
+			continue
+		shown = name.replace("[", "(").replace("]", ")")
+		links.append(f"- ![{shown}]({url}?raw=true)" if name.lower().endswith(IMAGE_EXTENSIONS) else f"- [{shown}]({url})")
+	attached = len(links)
+	if links:
+		if post:
+			post(97, _("Adding the links to the issue..."))
+		extended = full_body + ("\n\n" if full_body else "") + "### " + _("Attachments") + "\n\n" + "\n".join(links)
+		patched = gh("PATCH", f"/repos/{full}/issues/{number}", body={"body": extended})
+		if not patched.ok:
+			problems.append(_("The files were saved in the repository but the links could not be added to the issue: {reason}").format(reason=patched.message))
+	return Result(res.code, (res, inline_names, attached, problems), res.headers)
+
+
+# ----------------------------------------------------------------------
 # Issue forms (.yml templates)
 # ----------------------------------------------------------------------
 
@@ -1376,6 +1535,7 @@ class IssueFormDialog(AccessibleDialog):
 		super().__init__(parent, _("New Issue: {name}").format(name=template["name"]), (680, 620))
 		self.template = template
 		self.result = None
+		self.files = []  # files chosen with Add Files
 		self._rows = []  # (item, controls)
 		sizer = wx.BoxSizer(wx.VERTICAL)
 		scroller = wx.ScrolledWindow(self, style=wx.VSCROLL)
@@ -1433,8 +1593,10 @@ class IssueFormDialog(AccessibleDialog):
 					choices = options if _required(item) else [_("None")] + options
 					control = wx.Choice(scroller, choices=choices)
 					default = _attr(item, "default")
-					index = default if isinstance(default, int) and 0 <= default < len(options) else 0
-					control.SetSelection(index + (0 if _required(item) else 1) if (isinstance(default, int) or _required(item)) else 0)
+					has_default = isinstance(default, int) and not isinstance(default, bool) and 0 <= default < len(options)
+					if choices:
+						# Start on the default answer when there is one; otherwise on "None" (optional) or the first answer (required).
+						control.SetSelection(default + (0 if _required(item) else 1) if has_default else 0)
 					inner.Add(control, 0, wx.ALL, PAD)
 					self._rows.append((item, control))
 			else:  # checkboxes
@@ -1451,12 +1613,13 @@ class IssueFormDialog(AccessibleDialog):
 				self._rows.append((item, controls))
 		scroller.SetSizer(inner)
 		sizer.Add(scroller, 1, wx.EXPAND)
+		issue_files_controls(wrap_label=620, relayout=False)(self, sizer)
 		row = wx.BoxSizer(wx.HORIZONTAL)
 		ok = wx.Button(self, wx.ID_OK, _("&Create Issue"))
 		ok.SetDefault()
 		ok.Bind(wx.EVT_BUTTON, self._on_ok)
 		row.Add(ok, 0, wx.ALL, PAD)
-		row.Add(wx.Button(self, wx.ID_CANCEL, _("&Cancel")), 0, wx.ALL, PAD)
+		row.Add(wx.Button(self, wx.ID_CANCEL, _("Cance&l")), 0, wx.ALL, PAD)  # not Alt+C: "Create Issue" has it
 		sizer.Add(row, 0, wx.ALIGN_RIGHT)
 		self.Bind(wx.EVT_CHAR_HOOK, self._on_char_hook)
 		# No automatic access keys here: labels come from the template.
@@ -1521,7 +1684,7 @@ class IssueFormDialog(AccessibleDialog):
 			parts.append(f"### {label}\n\n{text}")
 		self.result = {
 			"title": title, "body": "\n\n".join(parts), "labels": self.template["labels"],
-			"assignees": self.template["assignees"],
+			"assignees": self.template["assignees"], "files": list(self.files),
 		}
 		self.EndModal(wx.ID_OK)
 
@@ -1536,7 +1699,7 @@ def _template_choice_label(template):
 	return template["name"]
 
 
-def choose_issue_input(parent, templates, config):
+def choose_issue_input(parent, templates, config, web_repo=None):
 	"""Ask which template to use and fill it in. Returns a dict (title, body, labels, assignees), or None."""
 	from .core import open_url
 	entries = [("template", t) for t in templates]
@@ -1562,6 +1725,17 @@ def choose_issue_input(parent, templates, config):
 	if kind == "link":
 		open_url(data[1])
 		return None
+	# GitHub silently drops labels sent by someone without write access. Only its own web form adds them.
+	if kind == "template" and web_repo and data["labels"]:
+		if confirm(
+			parent,
+			_("This template adds the label {labels}. You do not have write access to this repository, so the label "
+			"is only added if you use the form on GitHub. Open that form in your browser?").format(
+				labels=", ".join(data["labels"])),
+			_("Label needed"),
+		):
+			open_url(f"https://github.com/{web_repo}/issues/new?template={quote(data['file'])}")
+		return None
 	if kind == "template" and data["kind"] == "form":
 		dialog = IssueFormDialog(parent, data)
 		try:
@@ -1578,11 +1752,11 @@ def choose_issue_input(parent, templates, config):
 			(_("&Description:"), "body", True, template["body"]),
 			(_("&Labels (optional, comma separated):"), "labels", False, ", ".join(template["labels"])),
 		],
-		ok_label=_("&Create Issue"),
+		ok_label=_("&Create Issue"), extra=issue_files_controls(wrap_label=540),
 	)
 	if not values:
 		return None
 	return {
 		"title": values["title"].strip(), "body": values["body"], "labels": split_names(values["labels"]),
-		"assignees": template["assignees"],
+		"assignees": template["assignees"], "files": values.get("files") or [],
 	}
