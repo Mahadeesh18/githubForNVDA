@@ -4,7 +4,7 @@ githubForNVDA is an accessible add-on designed for screen reader users who rely 
 
 ## Compatibility
 - Requires NVDA 2024.1 or later.
-- Tested up to 2026.2 (64-bit NVDA fully supported).
+- Tested up to 2026.3.3 (64-bit NVDA fully supported).
 - License: GPL v2.
 
 ## Table of Contents
