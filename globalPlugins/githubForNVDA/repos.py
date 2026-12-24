@@ -907,6 +907,32 @@ def create_repository(parent=None):
 MAX_VIEW_BYTES = 1024 * 1024
 
 
+class SaveChangesDialog(AccessibleDialog):
+	"""Asks what to do with unsaved changes. Escape goes back to the file without doing either."""
+
+	def __init__(self, parent, name):
+		super().__init__(parent, _("Save changes?"), resizable=False)
+		sizer = wx.BoxSizer(wx.VERTICAL)
+		question = _("Do you want to save changes to {name}?").format(name=name)
+		sizer.Add(wx.StaticText(self, label=escape_label(question)), 0, wx.ALL, 12)
+		row = wx.BoxSizer(wx.HORIZONTAL)
+		save = wx.Button(self, wx.ID_YES, _("&Yes, save and go back"))
+		discard = wx.Button(self, wx.ID_NO, _("&No, discard and go back"))
+		for button in (save, discard):
+			button.Bind(wx.EVT_BUTTON, lambda e: self.EndModal(e.GetId()))
+			row.Add(button, 0, wx.ALL, 5)
+		save.SetDefault()
+		sizer.Add(row, 0, wx.ALIGN_CENTER | wx.ALL, 6)
+		self.Bind(wx.EVT_CHAR_HOOK, self._on_escape)
+		self.layout(sizer, fit=True, focus=save)
+
+	def _on_escape(self, event):
+		if event.GetKeyCode() == wx.WXK_ESCAPE:
+			self.EndModal(wx.ID_CANCEL)
+		else:
+			event.Skip()
+
+
 class FileViewDialog(AccessibleDialog):
 	"""Shows a file in a text box. Writers can edit it and commit the change.
 
@@ -932,6 +958,7 @@ class FileViewDialog(AccessibleDialog):
 
 		row = wx.WrapSizer(wx.HORIZONTAL)
 		self.btn_save = None
+		self._saving = False
 		if ctx.can_write:
 			self.btn_save = self.add_button(row, _("Sa&ve Changes (Commit)"), self.on_save)
 			self.btn_save.Enable(False)
@@ -1074,15 +1101,21 @@ class FileViewDialog(AccessibleDialog):
 
 	# --- saving ------------------------------------------------------
 	def can_close(self):
-		if self.is_text and self.can_edit and self.text.IsModified():
-			return confirm(
-				self, _("You have unsaved changes. Close and discard them?"), _("Unsaved Changes"),
-				warning=True, default_no=True,
-			)
-		return True
+		if not (self.is_text and self.can_edit and self.text.IsModified()):
+			return True
+		if self._saving:
+			ui.message(_("Saving..."))
+			return False
+		answer = show_modal(SaveChangesDialog(self, self.entry["name"]))
+		if answer == wx.ID_NO:
+			return True
+		if answer == wx.ID_YES:
+			# The window closes itself once GitHub has accepted the change, so a failed save loses nothing.
+			wx.CallAfter(self.on_save, None, True)
+		return False
 
-	def on_save(self, event):
-		if not (self.is_text and self.can_edit):
+	def on_save(self, event, close_after=False):
+		if self._saving or not (self.is_text and self.can_edit):
 			return
 		if not self.text.IsModified():
 			ui.message(_("No changes to save."))
@@ -1094,9 +1127,12 @@ class FileViewDialog(AccessibleDialog):
 		data = encode_text(self.text.GetValue(), self.encoding, self.crlf)
 		ui.message(_("Saving..."))
 		self.btn_save.Enable(False)
+		self._saving = True
+		saved_text = self.text.GetValue()
 
 		def done(res):
 			self.btn_save.Enable(True)
+			self._saving = False
 			if res.ok and isinstance(res.data, dict):
 				self.sha = (res.data.get("content") or {}).get("sha", self.sha)
 				self.entry["sha"] = self.sha
@@ -1104,6 +1140,8 @@ class FileViewDialog(AccessibleDialog):
 				ui.message(
 					_("Changes committed to {branch}").format(branch=self.ctx.ref or _("the default branch"))
 				)
+				if close_after and self.text.GetValue() == saved_text:
+					self.request_close()
 			else:
 				ui.message(_("Save failed.") + " " + res.message)
 
