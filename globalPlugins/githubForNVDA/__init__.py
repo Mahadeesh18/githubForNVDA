@@ -44,6 +44,13 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 		watcher.start()
 		self._updateTimer = wx.CallLater(3000, self._startupUpdateCheck)
 
+	def event_valueChange(self, obj, nextHandler):
+		# Our upload window makes its own beeps and speaks every ten percent.
+		from .core import own_progress_bars
+		if getattr(obj, "windowHandle", None) in own_progress_bars:
+			return
+		nextHandler()
+
 	def _startupUpdateCheck(self):
 		from .updater import check_on_startup
 		check_on_startup()

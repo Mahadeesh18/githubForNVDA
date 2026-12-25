@@ -13,6 +13,8 @@ import config
 import ctypes
 import globalVars
 import gui
+import io
+import json
 import os
 import queueHandler
 import re
@@ -883,9 +885,36 @@ def _remember_rate_limit(headers):
 CONNECT_TIMEOUT = 8
 
 
+class ProgressBody:
+	"""A request body that reports how much of it has been sent, as a fraction from 0 to 1."""
+
+	def __init__(self, stream, on_sent):
+		self.stream = stream
+		self.on_sent = on_sent
+		self.size = stream.seek(0, os.SEEK_END)
+		self.rewind()
+
+	def __len__(self):
+		return self.size  # gives the request a Content-Length, which GitHub needs
+
+	def __iter__(self):  # makes requests stream this object instead of treating it as form fields
+		return iter(lambda: self.read(8192), b"")
+
+	def rewind(self):
+		self.stream.seek(0)
+		self.sent = 0
+
+	def read(self, size=-1):
+		chunk = self.stream.read(size)
+		self.sent += len(chunk)
+		if chunk:
+			self.on_sent(self.sent / self.size)
+		return chunk
+
+
 def gh(
 	method, url, params=None, body=None, accept=None, auth=True, timeout=30,
-	stream=False, binary=False, data=None, headers=None, retries=None,
+	stream=False, binary=False, data=None, headers=None, retries=None, on_sent=None,
 ):
 	"""Send one request and return a Result. Never raises for network problems."""
 	method = method.upper()
@@ -900,11 +929,20 @@ def gh(
 		request_headers["Pragma"] = "no-cache"
 	if headers:
 		request_headers.update(headers)
+	if on_sent:
+		if data is None:
+			data = io.BytesIO(json.dumps(body).encode("utf-8"))
+			request_headers["Content-Type"] = "application/json"
+		data = ProgressBody(data, on_sent)
+		if not data.size:
+			data = b""  # an empty file has nothing to report
 	attempts = (2 if method in ("GET", "HEAD") else 0) if retries is None else retries
 	response = None
 	slow = 0
 	wait = (min(CONNECT_TIMEOUT, timeout), timeout) if isinstance(timeout, (int, float)) else timeout
 	for attempt in range(attempts + 1):
+		if isinstance(data, ProgressBody):
+			data.rewind()
 		try:
 			response = get_session().request(
 				method, url, headers=request_headers, params=params,
@@ -1624,18 +1662,27 @@ class FormDialog(AccessibleDialog):
 		self.EndModal(wx.ID_OK)
 
 
-class ProgressDialog(AccessibleDialog):
-	"""A small window with a progress bar and a rising beep, for uploads that take a while.
+# Window handles of our own progress bars. The global plugin keeps NVDA's progress beeps off these,
+# so that they do not sound on top of ours.
+own_progress_bars = set()
 
-	The work runs on another thread and calls post(percent, text). The window closes itself when the
-	work is finished. Cancel (or Escape) only asks the work to stop; it stops at the next safe point."""
+
+class ProgressDialog(AccessibleDialog):
+	"""A small window with a progress bar, for uploads that take a while.
+
+	The work runs on another thread and calls post(percent, text). The bar moves towards that value one
+	percent at a time: every percent has its own beep, and every ten percent is spoken. The window closes
+	itself when the work is finished. Cancel (or Escape) only asks the work to stop; it stops at the next
+	safe point."""
+
+	STEP_MS = 50
 
 	def __init__(self, parent, title, first_text):
 		super().__init__(parent, title, resizable=False)
 		self.cancel_event = threading.Event()
 		self._finished = False
-		self._last_beep = 0.0
-		self._last_spoken = 0.0
+		self._target = 0
+		self._shown = 0
 		self._last_text = ""
 		sizer = wx.BoxSizer(wx.VERTICAL)
 		self.label = wx.StaticText(self, label=first_text)
@@ -1646,6 +1693,11 @@ class ProgressDialog(AccessibleDialog):
 		self.cancel_button = wx.Button(self, wx.ID_CANCEL, _("&Cancel Upload"))
 		sizer.Add(self.cancel_button, 0, wx.ALIGN_CENTER | wx.ALL, PAD)
 		self.layout(sizer, fit=True, focus=self.gauge)
+		self._handle = self.gauge.GetHandle()
+		own_progress_bars.add(self._handle)
+		self._timer = wx.Timer(self)
+		self.Bind(wx.EVT_TIMER, self._step, self._timer)
+		self._timer.Start(self.STEP_MS)
 
 	def post(self, percent, text):
 		"""Thread-safe: show this progress."""
@@ -1654,23 +1706,35 @@ class ProgressDialog(AccessibleDialog):
 	def _update(self, percent, text):
 		if self._dead or self._finished:
 			return
-		percent = max(0, min(100, int(percent)))
-		self.gauge.SetValue(percent)
+		self._target = max(self._target, min(100, int(percent)))
 		if text and text != self._last_text:
 			self._last_text = text
 			self.label.SetLabel(escape_label(text))  # a file name with "&" must not turn into an access key
 			self.Layout()
-			now = time.time()
-			if now - self._last_spoken >= 2.0:
-				self._last_spoken = now
-				say(text)
-		now = time.time()
-		if get_pref("uploadProgressBeep") and now - self._last_beep >= 0.6:
-			self._last_beep = now
+
+	def _beep(self, pitch, length):
+		if get_pref("uploadProgressBeep"):
 			try:
-				tones.beep(220 + percent * 10, 40)  # climbs from low to high as the upload gets nearer the end
+				tones.beep(pitch, length)
 			except Exception:
 				log.debugWarning("GitHub for NVDA: beep failed", exc_info=True)
+
+	def _step(self, event):
+		if self._dead:
+			return
+		if self._shown < self._target:
+			self._shown += 1
+			self.gauge.SetValue(self._shown)
+			self._beep(220 + self._shown * 10, 30)  # climbs from low to high
+			if self._shown % 10 == 0:
+				say(_("{percent} percent").format(percent=self._shown))
+		elif self._finished:
+			self._close()
+
+	def _close(self):
+		self._timer.Stop()
+		own_progress_bars.discard(self._handle)
+		self.EndModal(wx.ID_OK)
 
 	def can_close(self):
 		if self._finished:
@@ -1682,18 +1746,14 @@ class ProgressDialog(AccessibleDialog):
 			say(_("Cancelling. Please wait..."))
 		return False  # the window closes by itself when the work has stopped
 
-	def finish(self):
+	def finish(self, succeeded=True):
 		if self._dead:
 			return
 		self._finished = True
-		if not self.cancel_event.is_set():
-			self.gauge.SetValue(100)
-			if get_pref("uploadProgressBeep"):
-				try:
-					tones.beep(1500, 100)  # finished
-				except Exception:
-					log.debugWarning("GitHub for NVDA: beep failed", exc_info=True)
-		self.EndModal(wx.ID_OK)
+		if succeeded and not self.cancel_event.is_set():
+			self._target = 100  # the window closes once the bar has got there
+		else:
+			self._close()
 
 
 def run_with_progress(parent, title, first_text, work, done):
@@ -1706,7 +1766,7 @@ def run_with_progress(parent, title, first_text, work, done):
 
 	def finished(res):
 		box["result"] = res
-		dialog.finish()
+		dialog.finish(getattr(res, "ok", True))
 
 	run_async(lambda: work(dialog.post, dialog.cancel_event), finished)
 	show_modal(dialog)
@@ -2079,58 +2139,60 @@ def current_version():
 
 def whats_new_text():
 	return _(
-		"""What's new in GitHub for NVDA
+		"""What's New
 
-This window opens the first time you open GitHub for NVDA after it is installed or updated, and the main menu opens right after you close it. Press Tab to reach the buttons. "Don't show again" hides this window until the next update. OK closes it for now, so it opens again the next time. Either way the main menu opens next. You can read this again whenever you like: use the command "Opens the What's New page" in NVDA menu, Preferences, Input gestures, GitHub for NVDA.
+-While files upload, there is now a beep for every percent, and every ten percent is spoken.
+The progress of a large file moves while it is being sent.
 
+-In Search Public Repositories you can now open a repository or its README, open it in the browser, add or remove a bookmark, star or unstar, fork, copy its links and download it, straight from the results.
 
-NEW IN THIS UPDATE
+-This window has a "Don't show again" check box and a Copy What's New button.
 
-- Download Counts, in the main menu, shows how often the release files of the repositories you add have been downloaded, with a details window and a Copy Details button.
-- The add-on can check GitHub for its own updates when NVDA starts. The check box and the Check for updates button are in NVDA Settings, GitHub for NVDA, together with the Download Counts options.
-- Delete Release now removes the release and its tag. The tag of a draft release is left alone.
-- When an issue template adds a label and you do not have write access, you are offered the form on GitHub, so that the label is not lost.
-
-Thank you for using GitHub for NVDA. Questions and bug reports: Mahadeesh18@gmail.com or https://github.com/Mahadeesh18/githubForNVDA"""
+Thank you for using githubForNVDA.
+Questions and bug reports:
+Mahadeesh18@gmail.com or https://github.com/Mahadeesh18"""
 	)
 
 
 class WhatsNewDialog(AccessibleDialog):
-	"""Read-only text. Tab goes to "Don't show again", then OK."""
+	"""Read-only text. Tab goes to the "Don't show again" check box, Copy What's New, then OK."""
 
 	def __init__(self, parent):
 		super().__init__(parent, _("What's New in GitHub for NVDA"), (760, 600))
-		self.dont_show = False
 		sizer = wx.BoxSizer(wx.VERTICAL)
 		sizer.Add(wx.StaticText(self, label=_("&What's new:")), 0, wx.ALL, 5)
 		self.text = wx.TextCtrl(
 			self, value=whats_new_text(), style=wx.TE_MULTILINE | wx.TE_READONLY | wx.TE_BESTWRAP,
 		)
 		sizer.Add(self.text, 1, wx.EXPAND | wx.ALL, 5)
+		self.dont_show = None  # the check box value, once OK is pressed
+		self.never = wx.CheckBox(self, label=_("&Don't show again"))
+		self.never.SetValue(not should_show())
+		sizer.Add(self.never, 0, wx.ALL, 5)
 		row = wx.BoxSizer(wx.HORIZONTAL)
-		never = wx.Button(self, label=_("&Don't show again"))
-		never.Bind(wx.EVT_BUTTON, self._on_never)
-		row.Add(never, 0, wx.ALL, 5)
+		copy = wx.Button(self, label=_("&Copy What's New"))
+		copy.Bind(wx.EVT_BUTTON, lambda e: copy_to_clipboard(self.text.GetValue(), _("What's new copied.")))
+		row.Add(copy, 0, wx.ALL, 5)
 		ok = wx.Button(self, wx.ID_OK, _("&OK"))
 		ok.SetDefault()
-		ok.Bind(wx.EVT_BUTTON, lambda e: self.EndModal(wx.ID_OK))
+		ok.Bind(wx.EVT_BUTTON, self._on_ok)
 		row.Add(ok, 0, wx.ALL, 5)
 		sizer.Add(row, 0, wx.ALIGN_RIGHT)
 		self.SetEscapeId(wx.ID_OK)
 		self.layout(sizer, focus=self.text)
 		self.text.SetInsertionPoint(0)
 
-	def _on_never(self, event):
-		self.dont_show = True
+	def _on_ok(self, event):
+		self.dont_show = self.never.GetValue()
 		self.EndModal(wx.ID_OK)
 
 
 def show_whats_new(parent=None):
-	"""Show the window. "Don't show again" remembers this version, so it stays hidden until the next update."""
+	"""Show the window. With "Don't show again" checked, it stays hidden until the next update."""
 	dialog = WhatsNewDialog(parent or gui.mainFrame)
 	show_modal(dialog)
-	if dialog.dont_show:
-		set_pref("whatsNewSeenVersion", current_version())
+	if dialog.dont_show is not None:
+		set_pref("whatsNewSeenVersion", current_version() if dialog.dont_show else "")
 
 
 def should_show():

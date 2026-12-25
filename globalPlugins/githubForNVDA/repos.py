@@ -170,13 +170,13 @@ def resolve_ref_path(full, segments):
 # Git data helpers: change many files in ONE commit
 # ----------------------------------------------------------------------
 
-def create_blob(full, data_bytes):
+def create_blob(full, data_bytes, on_sent=None):
 	"""Store file content in the repository and return a Result whose data is the blob sha."""
 	if data_bytes:
 		body = {"content": base64.b64encode(data_bytes).decode("ascii"), "encoding": "base64"}
 	else:
 		body = {"content": "", "encoding": "utf-8"}
-	res = gh("POST", f"/repos/{full}/git/blobs", body=body, timeout=120, retries=1)
+	res = gh("POST", f"/repos/{full}/git/blobs", body=body, timeout=120, retries=1, on_sent=on_sent)
 	if res.ok and isinstance(res.data, dict):
 		return Result(res.code, res.data.get("sha"), res.headers)
 	return res
@@ -657,6 +657,7 @@ def upload_release_files(full, release, files, progress=None, cancel=None):
 				res = gh(
 					"POST", base, params={"name": name}, data=handle,
 					headers={"Content-Type": content_type}, timeout=900, retries=0,
+					on_sent=(lambda f, n=number, m=name: progress(n, len(files), m, f)) if progress else None,
 				)
 		except OSError as e:
 			failed.append(f"{name} ({e.strerror or e})")
@@ -738,9 +739,9 @@ def create_release(parent, full, branch, on_done=None):
 		cancel = cancel_event
 		total_weight = float(sum(sizes)) or 1.0
 
-		def progress(number, total, name):
-			before = sum(sizes[:number - 1])
-			post(5 + int(before / total_weight * 95),
+		def progress(number, total, name, fraction=0.0):
+			before = sum(sizes[:number - 1]) + sizes[number - 1] * fraction
+			post(5 + int(before / total_weight * 94),
 				_("Uploading {number} of {total}: {name}").format(number=number, total=total, name=name))
 
 		post(2, _("Creating release..."))
@@ -1497,8 +1498,8 @@ class ItemActions:
 			weight_total = float(sum(weights)) or 1.0
 			state = {"done": 0.0}
 
-			def show(number, name, limit):
-				post(int(state["done"] / weight_total * limit),
+			def show(number, name, limit, fraction=0.0):
+				post(int((state["done"] + weights[number - 1] * fraction) / weight_total * limit),
 					_("Uploading {number} of {total}: {name}").format(number=number, total=total, name=name))
 
 			branch = gh("GET", f"/repos/{full}/branches/{q(ref, '/')}") if ref else Result(404, None, {})
@@ -1534,7 +1535,10 @@ class ItemActions:
 				try:
 					with open(path, "rb") as f:
 						data = f.read()
-					blob = create_blob(full, data)
+					blob = create_blob(
+						full, data,
+						lambda f, n=number, p=path: show(n, os.path.basename(p), 95, f),
+					)
 					if blob.ok:
 						entries.append({"path": remote, "mode": "100644", "type": "blob", "sha": blob.data})
 					else:

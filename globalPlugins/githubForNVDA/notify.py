@@ -940,9 +940,30 @@ class SearchDialog(AccessibleDialog):
 		self.listbox.enter_action = lambda: self.on_open(None)
 		sizer.Add(self.listbox, 1, wx.EXPAND | wx.ALL, PAD)
 		row = wx.WrapSizer(wx.HORIZONTAL)
+		def button(label, action):
+			return self.add_button(row, label, lambda e: action())
+
+		self.open_button = button(_("Open Re&pository"), lambda: self.on_open(None))
+		self.readme_button = button(_("&View README"), lambda: self.with_repo(lambda a: a.view_readme()))
+		self.bookmark_button = button(_("Add Boo&kmark"), self.on_bookmark)
+		self.star_button = button(_("S&tar"), self.on_star)
+		self.fork_button = button(_("Fork Repositor&y"), lambda: self.with_repo(lambda a: a.fork()))
+		self.clone_button = button(_("Copy &Clone Repository Link"), lambda: self.with_repo(lambda a: a.copy_clone_url()))
+		self.link_button = button(_("Copy Repository &Link"), lambda: self.with_repo(lambda a: a.copy_link()))
+		self.zip_button = button(_("Copy ZIP L&ink"), lambda: self.with_repo(lambda a: a.copy_zip_link()))
+		self.download_button = button(_("&Download Repository"), lambda: self.with_repo(lambda a: a.download()))
+		self.browser_button = button(_("Open in Bro&wser"), self.on_browser)
+		self.copy_button = button(_("Copy Result Lin&k"), self.on_copy)
+		self._details = {}  # repository payloads from GitHub, by lower case full name
+		self._stars = {}  # True or False, by lower case full name
+		self._star_timer = None
 		row.Add(self.close_button(), 0, wx.ALL, 3)
 		sizer.Add(row, 0, wx.ALIGN_CENTER)
+		self.listbox.Bind(wx.EVT_LISTBOX, lambda e: self.update_buttons())
+		self.listbox.Bind(wx.EVT_SET_FOCUS, self._on_results_focus)
+		self.listbox.Bind(wx.EVT_CONTEXT_MENU, self.on_menu)
 		self.layout(sizer, focus=self.query)
+		self.update_buttons()
 		self._search_id = 0
 		if initial_query:
 			wx.CallAfter(self.search)
@@ -1013,16 +1034,20 @@ class SearchDialog(AccessibleDialog):
 				return
 			items = res.data.get("items", [])
 			self.kind, self.results = kind, items
+			self._details.clear()
+			self._stars.clear()
 			self.total = res.data.get("total_count", 0)
 			self.listbox.Set([self._label(r) for r in items])
 			if items:
 				self.listbox.SetSelection(0)
 				self.listbox.SetFocus()
+				self.update_buttons()
 				if self.total > len(items):
 					ui.message(_("{count} of {total} results").format(count=len(items), total=self.total))
 				else:
 					ui.message(_("{count} results").format(count=len(items)))
 			else:
+				self.update_buttons()
 				ui.message(_("Nothing found."))
 
 		def one(number):
@@ -1059,6 +1084,215 @@ class SearchDialog(AccessibleDialog):
 			return Result(200, {"items": items, "total_count": total if total is not None else len(items)}, {})
 
 		self.run(work, done)
+
+	def _selected_result(self):
+		i = self.listbox.GetSelection()
+		return self.results[i] if 0 <= i < len(self.results) else None
+
+	def _selected_repo(self):
+		"""The owner/repo of the selected result, or None (nothing selected, or a user)."""
+		item = self._selected_result()
+		if item is None or self.kind == 1:
+			return None
+		if self.kind == 0:
+			return item.get("full_name")
+		if self.kind == 2:
+			url = item.get("repository_url", "")
+			return url.split("/repos/", 1)[1] if "/repos/" in url else None
+		return (item.get("repository") or {}).get("full_name")
+
+	def update_buttons(self):
+		from .repos import is_bookmarked
+		full = self._selected_repo()
+		has_result = self._selected_result() is not None
+		repo_search = self.kind == 0
+		key = (full or "").lower()
+		self.bookmark_button.SetLabel(
+			_("Remove Boo&kmark") if full and is_bookmarked(full) else _("Add Boo&kmark")
+		)
+		self.star_button.SetLabel(_("Uns&tar") if self._stars.get(key) else _("S&tar"))
+		for control in (
+			self.readme_button, self.bookmark_button, self.fork_button, self.clone_button,
+			self.link_button, self.zip_button, self.download_button,
+		):
+			control.Show(bool(full))
+		self.star_button.Show(bool(full) and has_token())
+		self.open_button.SetLabel(_("Open Re&pository") if repo_search else _("Ope&n Result"))
+		self.open_button.Show(has_result)
+		self.browser_button.Show(has_result)
+		self.copy_button.Show(has_result and not repo_search)
+		self.Layout()
+		# Ask about the star a moment later, so moving quickly through the list sends no extra requests.
+		if full and has_token() and key not in self._stars:
+			if self._star_timer is not None:
+				self._star_timer.Stop()
+			self._star_timer = wx.CallLater(400, self._check_star, full)
+
+	def _check_star(self, full):
+		if not self.alive or full != self._selected_repo():
+			return
+
+		def done(res):
+			if res.code in (204, 404):
+				self._stars[full.lower()] = res.code == 204
+				self.update_buttons()
+
+		self.run(lambda: gh("GET", f"/user/starred/{full}"), done)
+
+	def _on_results_focus(self, event):
+		# A bookmark or star may have been changed in a window that was opened from here.
+		self._stars.clear()
+		self.update_buttons()
+		event.Skip()
+
+	def _actions(self, full, repo):
+		from .repos import RepoActions
+		index = self.listbox.GetSelection()
+
+		def changed(new):
+			if self.kind == 0 and 0 <= index < len(self.results):
+				self.results[index].update(new)
+				self.listbox.SetString(index, self._label(self.results[index]))
+			self._details.pop(full.lower(), None)
+			self.update_buttons()
+
+		def deleted():
+			if self.kind == 0 and 0 <= index < len(self.results):
+				del self.results[index]
+				self.listbox.Delete(index)
+				if self.results:
+					self.listbox.SetSelection(min(index, len(self.results) - 1))
+			self.update_buttons()
+
+		actions = RepoActions(self, repo, on_changed=changed, on_deleted=deleted)
+		actions.starred = self._stars.get(full.lower())
+		return actions
+
+	def with_repo(self, action):
+		"""Call action(RepoActions) for the selected repository, once its details are known."""
+		full = self._selected_repo()
+		if not full:
+			ui.message(_("Select a repository first."))
+			return
+		key = full.lower()
+		if key in self._details:
+			action(self._actions(full, self._details[key]))
+			return
+
+		def done(res):
+			if not res.ok or not isinstance(res.data, dict):
+				ui.message(_("That did not work.") + " " + res.message)
+				return
+			self._details[key] = res.data
+			# Do nothing if you moved to another result while waiting.
+			if full == self._selected_repo():
+				action(self._actions(full, res.data))
+
+		self.run(lambda: gh("GET", f"/repos/{full}"), done)
+
+	def on_bookmark(self):
+		from .repos import is_bookmarked, toggle_bookmark
+		full = self._selected_repo()
+		if not full:
+			ui.message(_("Select a repository first."))
+			return
+		added = toggle_bookmark(full)
+		# If saving failed, the reason has already been spoken.
+		if is_bookmarked(full) == added:
+			ui.message(_("Bookmark added") if added else _("Bookmark removed"))
+		self.update_buttons()
+
+	def on_star(self):
+		if not has_token():
+			ui.message(_("Set your token first to star repositories."))
+			return
+
+		def toggle(actions):
+			key = actions.full.lower()
+
+			def after():
+				self._stars[key] = actions.starred
+				self.update_buttons()
+
+			if actions.starred is not None:
+				actions.toggle_star(after)
+				return
+
+			def known():
+				if actions.starred is None:
+					ui.message(_("Could not check whether you starred {name}.").format(name=actions.full))
+				else:
+					actions.toggle_star(after)
+
+			actions.check_star(known)
+
+		self.with_repo(toggle)
+
+	def on_browser(self):
+		from .core import open_url
+		item = self._selected_result()
+		if item:
+			open_url(item.get("html_url"))
+
+	def on_copy(self):
+		from .core import copy_to_clipboard
+		item = self._selected_result()
+		if item:
+			copy_to_clipboard(item.get("html_url", ""), _("Link copied."))
+
+	def on_menu(self, event):
+		if self._selected_result() is None:
+			return
+		position = self.menu_position(event, self.listbox)
+		if not self._selected_repo():
+			self.popup_menu([
+				(_("&Open"), lambda: self.on_open(None)),
+				(_("Open in Bro&wser"), self.on_browser),
+				(_("Copy &Link"), self.on_copy),
+			], position)
+			return
+		self.with_repo(lambda actions: self._repo_menu(actions, position))
+
+	def _repo_menu(self, actions, position):
+		from .repos import permissions
+
+		def show():
+			if permissions(actions.repo)[0]:
+				# Your own repository, or one you can write to: the same menu as in My Repositories.
+				entries = actions.menu_entries()
+				entries = [
+					(label, self.on_star if action == actions.toggle_star else
+					self.on_bookmark if action == actions.toggle_bookmark else action)
+					for label, action in entries
+				]
+			else:
+				entries = [
+					(_("&Open Repository"), actions.open),
+					(_("Open in Bro&wser"), actions.open_in_browser),
+					(_("View &README"), actions.view_readme),
+					(self.bookmark_button.GetLabel(), self.on_bookmark),
+				]
+				if has_token():
+					entries.append((self.star_button.GetLabel(), self.on_star))
+				entries += [
+					(_("&Fork Repository"), actions.fork),
+					(_("Copy &Clone Repository Link"), actions.copy_clone_url),
+					(_("Copy Repository &Link"), actions.copy_link),
+					(_("Copy ZIP L&ink"), actions.copy_zip_link),
+					(_("&Download Repository"), actions.download),
+				]
+			if self.kind != 0:
+				entries += [(_("Ope&n Result"), lambda: self.on_open(None)), (_("Copy Result Link"), self.on_copy)]
+			self.popup_menu(entries, position)
+
+		def known():
+			if actions.starred is not None:
+				self._stars[actions.full.lower()] = actions.starred
+				self.update_buttons()
+			show()
+
+		# Learn whether it is starred first, so the menu says Star or Unstar correctly.
+		actions.check_star(known)
 
 	def on_open(self, event):
 		i = self.listbox.GetSelection()
