@@ -233,7 +233,7 @@ def show_notifications(parent):
 		(_("Copy Lin&k"), lambda d, n: copy_to_clipboard(html_url(n), _("Link copied."))),
 	]
 	show_modal(PagedListDialog(
-		parent, _("Notifications"), fetch, notification_label, actions, empty=_("No notifications."),
+		parent, _("Notifications"), fetch, notification_label, actions, empty=_("No notifications here. To see the ones you have already read, choose All under Show."),
 		choices=[(_("&Show:"), [_("Unread only"), _("All"), _("Unread, involving me directly")])],
 	))
 
@@ -320,6 +320,12 @@ def play_notification_sound(choice=None, custom_file=None):
 				nvwave.playWaveFile(NOTIFICATION_SOUND, asynchronous=True)
 			except Exception:
 				log.debugWarning("GitHub for NVDA: default notification sound failed", exc_info=True)
+
+
+def alert_sound():
+	"""The sound for every kind of notification, unless sounds are turned off in Settings."""
+	if get_pref("notificationBeep"):
+		play_notification_sound()
 
 
 def newer_than(items, last_seen):
@@ -664,6 +670,23 @@ class GitHubSettingsPanel(SettingsPanel):
 		seconds = [s for s, _label in INTERVALS]
 		current = get_pref("downloadCheckSeconds")
 		self.downloadEvery.SetSelection(seconds.index(current) if current in seconds else 0)
+		from gui import nvdaControls
+		from .activity import INTERVALS as TIMES, KINDS, wanted
+		self.activityKinds = helper.addLabeledControl(
+			_("Notify me when (check the ones you want):"), nvdaControls.CustomCheckListBox,
+			choices=[label for _key, label in KINDS],
+		)
+		chosen = wanted()
+		self.activityKinds.CheckedItems = [i for i, (key, _label) in enumerate(KINDS) if key in chosen]
+		self.activityKinds.SetSelection(0)
+		self.activityEvery = helper.addLabeledControl(
+			_("Look for new activity every:"), wx.Choice, choices=[label for _seconds, label in TIMES]
+		)
+		times = [s for s, _label in TIMES]
+		current = get_pref("activitySeconds")
+		self.activityEvery.SetSelection(times.index(current) if current in times else 1)
+		self.detailedLog = helper.addItem(wx.CheckBox(self, label=_("Write a detailed GitHub for NVDA log")))
+		self.detailedLog.SetValue(bool(get_pref("detailedLogOn")))
 		self.autoUpdate = helper.addItem(wx.CheckBox(self, label=_("Automatically check for updates on NVDA startup")))
 		self.autoUpdate.SetValue(bool(get_pref("autoUpdate")))
 		update = wx.Button(self, label=_("Check for updates"))
@@ -683,6 +706,14 @@ class GitHubSettingsPanel(SettingsPanel):
 			set_pref("downloadCheckSeconds", every)
 			watcher.wake.set()
 		set_pref("autoUpdate", self.autoUpdate.GetValue())
+		set_pref("detailedLogOn", self.detailedLog.GetValue())
+		from .activity import INTERVALS as TIMES, KINDS, watcher as activity
+		kinds = ",".join(KINDS[i][0] for i in self.activityKinds.CheckedItems)
+		seconds = TIMES[max(0, self.activityEvery.GetSelection())][0]
+		if (kinds, seconds) != (get_pref("activityKinds"), get_pref("activitySeconds")):
+			set_pref("activityKinds", kinds)
+			set_pref("activitySeconds", seconds)
+			activity.wake.set()
 
 	def _soundChoice(self):
 		return SOUND_CHOICES[max(0, self.sound.GetSelection())][0]
@@ -865,6 +896,8 @@ class GitHubSettingsPanel(SettingsPanel):
 		set_pref("uploadProgressBeep", self.uploadBeep.GetValue())
 		set_pref("downloadFolder", self.folder.GetValue().strip())
 		self._saveDownloadControls()
+		from .announce import find_developer
+		find_developer()
 		monitor.start()
 
 
@@ -1569,6 +1602,15 @@ class MainMenuDialog(AccessibleDialog):
 		]
 		from .downloads import show_downloads
 		entries.append((_("Download Counts"), lambda: show_downloads(self)))
+		from . import announce
+		if announce.is_developer:
+			entries.append((_("Send Notification to Users"), lambda: announce.send(self)))
+		wx.CallLater(500, announce.check, self)
+		from . import feedback
+		entries.append((_("Send Feedback to Developer"), lambda: feedback.send(self)))
+		if announce.is_developer:
+			entries.append((_("Users Feedback"), lambda: feedback.open_inbox(self)))
+		wx.CallLater(900, feedback.check_replies, self)
 		docs = user_guide_path()
 		if docs:
 			entries.append((_("User Guide in Browser"), lambda: os.startfile(docs) if hasattr(os, "startfile") else None))

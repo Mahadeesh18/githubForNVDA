@@ -54,6 +54,12 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 	def _startupUpdateCheck(self):
 		from .updater import check_on_startup
 		check_on_startup()
+		from .announce import find_developer
+		find_developer()
+		from .activity import watcher as activity
+		activity.start()
+		from .announce import listener
+		listener.start()
 
 	def _addPreferencesMenuItem(self):
 		"""NVDA menu, Preferences, GitHub for NVDA: opens the add-on's main menu."""
@@ -85,6 +91,12 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 			self._removePreferencesMenuItem()
 			self._monitor.stop()
 			self._updateTimer.Stop()
+			from .announce import listener
+			listener.stop()
+			from .feedback import watcher as feedback_watcher
+			feedback_watcher.stop()
+			from .activity import watcher as activity
+			activity.stop()
 			from .downloads import watcher
 			watcher.stop()
 			if self._panel in NVDASettingsDialog.categoryClasses:

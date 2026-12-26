@@ -25,34 +25,41 @@ _lock = threading.Lock()
 _checking = threading.Lock()
 INTERVALS = [(0, _("Off")), (900, _("15 minutes")), (3600, _("1 hour")), (21600, _("6 hours")), (86400, _("24 hours"))]
 SORTS = [
-	("most", _("Most downloads")), ("least", _("Least downloads")), ("new", _("Most new downloads")),
-	("recent", _("Newest release first")), ("name", _("Name, A to Z")), ("added", _("Order added")),
+	("most", _("Most downloads")), ("least", _("Least downloads")),
+	("new", _("Most new downloads")), ("new_least", _("Least new downloads")),
+	("recent", _("Newest release first")), ("name", _("Name, A to Z")), ("za", _("Name, Z to A")),
 ]
 
 
 def _sorted(data):
 	order = get_pref("downloadSort")
 	repos = list(data)
-	if order == "name":
-		return sorted(repos, key=str.lower)
-	keys = {
-		"most": lambda i: i.get("total", -1),
-		"least": lambda i: -i.get("total", float("inf")),
-		"new": lambda i: i.get("total", 0) - i.get("seen", i.get("total", 0)),
-		"recent": lambda i: (i.get("releases") or [{}])[0].get("date") or "",
-	}
-	if order in keys:
-		return sorted(repos, key=lambda r: keys[order](data[r]), reverse=True)
-	return repos
+	if order in ("name", "za"):
+		return sorted(repos, key=str.lower, reverse=order == "za")
+
+	def new(i):
+		return i.get("total", 0) - i.get("seen", i.get("total", 0))
+
+	if order == "least":
+		return sorted(repos, key=lambda r: data[r].get("total", float("inf")))
+	if order == "new_least":
+		return sorted(repos, key=lambda r: new(data[r]))
+	if order == "new":
+		return sorted(repos, key=lambda r: new(data[r]), reverse=True)
+	if order == "recent":
+		return sorted(repos, key=lambda r: (data[r].get("releases") or [{}])[0].get("date") or "", reverse=True)
+	return sorted(repos, key=lambda r: data[r].get("total", -1), reverse=True)
 
 
 def _ago(seconds):
 	minutes = int(max(0, seconds) // 60)
-	if minutes < 60:
-		return _("{n} min ago").format(n=minutes)
-	if minutes < 1440:
-		return _("{n} hours ago").format(n=minutes // 60)
-	return _("{n} days ago").format(n=minutes // 1440)
+	for size, one, many in (
+		(525600, _("1 year ago"), _("{n} years ago")), (43200, _("1 month ago"), _("{n} months ago")),
+		(1440, _("1 day ago"), _("{n} days ago")), (60, _("1 hour ago"), _("{n} hours ago")),
+	):
+		if minutes >= size:
+			return one if minutes // size == 1 else many.format(n=minutes // size)
+	return _("{n} min ago").format(n=minutes)
 
 
 def _count(release):
@@ -67,32 +74,35 @@ def _released(release):
 	return f"{when:%Y / %m / %d %H:%M} UTC ({_ago(age)})"
 
 
+def _release_lines(release):
+	kind = _("pre-release") if release.get("pre") else _("stable release")
+	lines = [f"{release['tag']}: {kind}."]
+	if release.get("date"):
+		lines.append(_("Released: {value}").format(value=_released(release)))
+	lines.append(_("Downloads: {value}").format(value=_count(release)))
+	return lines
+
+
 def _details_text(repo, info):
 	releases = info.get("releases", [])
+	total = str(info.get("total", 0))
+	if len(releases) > 1:
+		total += " (" + " + ".join(str(_count(r)) for r in reversed(releases)) + ")"  # oldest first
 	lines = [
 		_("Repository: {value}").format(value=repo),
 		_("Address: {value}").format(value=f"https://github.com/{repo}"),
-		_("Downloads of all releases: {value}").format(value=info.get("total", 0)),
+		_("Downloads of all releases: {value}").format(value=total),
 		_("Number of releases: {value}").format(value=len(releases)),
 	]
 	if releases:
-		latest = releases[0]
-		kind = _(" (pre-release)") if latest.get("pre") else ""
-		lines += ["", _("Latest release: {value}").format(value=latest["tag"] + kind)]
-		if latest.get("date"):
-			lines.append(_("Released: {value}").format(value=_released(latest)))
-		lines.append(_("Downloads: {value}").format(value=_count(latest)))
+		lines += ["", _("Latest release:")] + _release_lines(releases[0])
 	if len(releases) > 1:
 		lines += ["", _("Older releases:")]
-		for release in releases[1:]:
-			kind = _(" (pre-release)") if release.get("pre") else ""
-			day = release.get("date", "")[:10].replace("-", " / ")
-			line = _("{tag}{kind}: {count} downloads").format(tag=release["tag"], kind=kind, count=_count(release))
-			if day:
-				line += _(", released {date}").format(date=day)
-			lines.append(line)
-	if "fetched" in info:
-		lines += ["", _("Last fetched: {value}").format(value=_ago(time.time() - info["fetched"]))]
+		for index, release in enumerate(releases[1:]):
+			lines += ([""] if index else []) + _release_lines(release)
+	checked = info.get("checked")
+	value = _ago(time.time() - checked) if checked else _("not checked with Check Now yet")
+	lines += ["", _("Last fetched: {value}").format(value=value)]
 	return "\n".join(lines)
 
 
@@ -165,8 +175,12 @@ def _check_all(manual):
 			more = new["total"] - old["total"]
 			if more > 0:
 				news.append(_("{repo}: {count} new downloads").format(repo=repo, count=more))
+		if manual:
+			new["checked"] = time.time()  # "Last fetched" counts from your last Check Now
 		change(repo, **new)
 	if news:
+		from .notify import alert_sound
+		alert_sound()
 		say(". ".join(news))
 	elif manual:
 		say(_("No new downloads."))
@@ -268,7 +282,7 @@ class DownloadsDialog(AccessibleDialog):
 			if isinstance(info, dict):
 				with _lock:
 					data = load()
-					data[repo] = dict(info, seen=info["total"])
+					data[repo] = dict(info, seen=info["total"], checked=time.time())
 					_save(data)
 				self.fill()
 				say(_("Added."))
@@ -316,6 +330,10 @@ class DownloadsDialog(AccessibleDialog):
 			else:
 				show(getattr(new, "message", new))
 
+		releases = load()[repo].get("releases")
+		if releases is not None and all("date" in release for release in releases):
+			show()  # what the last check found; only Check Now counts as fetching again
+			return
 		say(_("Getting details."))
 		self.run(lambda: fetch(repo), done)
 

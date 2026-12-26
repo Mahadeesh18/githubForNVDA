@@ -206,6 +206,10 @@ class ConversationDialog(AccessibleDialog):
 		if is_pr:
 			self.btn_review = self.add_button(row, _("Submit &Review"), self.on_review)
 			self.btn_merge = self.add_button(row, _("&Merge Pull Request"), self.on_merge)
+		self.btn_conflicts = None
+		if is_pr:
+			self.btn_conflicts = self.add_button(row, _("Resolve Con&flicts"), self.on_conflicts)
+			self.btn_conflicts.Show(False)
 		self.btn_more = self.add_button(row, _("M&ore Actions..."), self.on_more)
 		row.Add(self.close_button(), 0, wx.ALL, 3)
 		sizer.Add(row, 0, wx.ALIGN_CENTER)
@@ -280,6 +284,10 @@ class ConversationDialog(AccessibleDialog):
 			self.btn_state.SetLabel(_("Re&open Issue") if closed else _("Close &Issue"))
 		if self.btn_merge:
 			self.btn_merge.Enable(bool(self.pr) and not closed and not merged)
+		if self.btn_conflicts:
+			conflicts = bool(self.pr) and self.pr.get("mergeable") is False and not closed and not merged
+			self.btn_conflicts.Show(conflicts)
+			self.Layout()
 		if self.btn_review:
 			self.btn_review.Enable(bool(self.pr) and not merged)
 		apply_access_keys(self)
@@ -333,6 +341,10 @@ class ConversationDialog(AccessibleDialog):
 				ui.message(_("Could not change the state.") + " " + res.message)
 
 		self.run(lambda: gh("PATCH", f"{self._api}/issues/{self.number}", body=payload), done)
+
+	def on_conflicts(self, event):
+		from .resolve import resolve
+		resolve(self, self.pr["base"]["repo"]["full_name"], self.number, self.load)
 
 	def on_merge(self, event):
 		methods = [

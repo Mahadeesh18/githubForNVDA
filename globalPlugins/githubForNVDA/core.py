@@ -651,6 +651,10 @@ CONFIG_SPEC = {
 	"downloadFolder": "string(default='')",
 	"autoUpdate": "boolean(default=True)",
 	"downloadSort": "string(default='most')",
+	"announcementSeen": "string(default='')",
+	"detailedLogOn": "boolean(default=True)",
+	"activityKinds": "string(default='stars,downloads,issues,comments,pulls,forks,followers')",
+	"activitySeconds": "integer(default=900)",
 	"downloadCheckSeconds": "integer(default=0)",
 }
 
@@ -671,6 +675,10 @@ DEFAULTS = {
 	"downloadFolder": "",
 	"autoUpdate": True,
 	"downloadSort": "most",
+	"announcementSeen": "",
+	"detailedLogOn": True,
+	"activityKinds": "stars,downloads,issues,comments,pulls,forks,followers",
+	"activitySeconds": 900,
 	"downloadCheckSeconds": 0,
 }
 
@@ -912,7 +920,29 @@ class ProgressBody:
 		return chunk
 
 
-def gh(
+def trace(message):
+	"""One line in the NVDA log for each thing the add-on does, when the detailed log is turned on.
+
+	Tokens, request contents and query strings are never written."""
+	try:
+		if get_pref("detailedLogOn"):
+			log.info("GitHub for NVDA: " + message)
+	except Exception:
+		log.debugWarning("GitHub for NVDA: could not write to the log", exc_info=True)
+
+
+def gh(method, url, *args, **kwargs):
+	"""One GitHub API request (see _gh), with a line in the log saying how it went."""
+	started = time.time()
+	res = _gh(method, url, *args, **kwargs)
+	trace("%s %s gave %s in %.1f s%s" % (
+		method, url.split("?")[0], res.code, time.time() - started,
+		"" if res.ok or res.code == 304 else ": " + str(res.message)[:300],
+	))
+	return res
+
+
+def _gh(
 	method, url, params=None, body=None, accept=None, auth=True, timeout=30,
 	stream=False, binary=False, data=None, headers=None, retries=None, on_sent=None,
 ):
@@ -1134,6 +1164,7 @@ def shutdown():
 
 def say(message):
 	"""Speak and braille a message. Safe to call from any thread."""
+	trace("said: " + str(message)[:200])
 	try:
 		queueHandler.queueFunction(queueHandler.eventQueue, ui.message, message)
 	except Exception:
@@ -1400,6 +1431,7 @@ class AccessibleDialog(wx.Dialog):
 		super().__init__(parent, title=title, size=size, style=style)
 		self._dead = False
 		self._close_approved = False
+		trace("window opened: %s (%s)" % (title, type(self).__name__))
 		self.Bind(wx.EVT_WINDOW_DESTROY, self._on_destroy)
 		self.Bind(wx.EVT_CLOSE, self._on_close_window)
 		self.Bind(wx.EVT_BUTTON, self._on_cancel_button, id=wx.ID_CANCEL)
@@ -1432,6 +1464,7 @@ class AccessibleDialog(wx.Dialog):
 	def _on_destroy(self, event):
 		if event.GetEventObject() is self:
 			self._dead = True
+			trace("window closed: %s" % type(self).__name__)
 		event.Skip()
 
 	@property
@@ -1489,6 +1522,12 @@ class AccessibleDialog(wx.Dialog):
 		return wx.Button(self, wx.ID_CANCEL, label or _("&Back"))
 
 	def add_button(self, row, label, handler, flags=wx.ALL, border=3):
+		action = handler
+
+		def handler(event):
+			trace("button pressed: %s in %s" % (button.GetLabel().replace("&", ""), type(self).__name__))
+			return action(event)
+
 		button = wx.Button(self, label=label)
 		button.Bind(wx.EVT_BUTTON, safe(handler))
 		row.Add(button, 0, flags, border)
@@ -1667,6 +1706,60 @@ class FormDialog(AccessibleDialog):
 own_progress_bars = set()
 
 
+class ProgressVoice:
+	"""Beeps once for every percent and speaks every ten percent.
+
+	It runs on its own thread, so it does not depend on any window or timer. set() and finish() may be
+	called from any thread."""
+
+	# Seconds between two percent. NVDA stops a beep when the next one starts, so beeps that follow
+	# each other too closely are cut off before they can be heard.
+	STEP = 0.1
+
+	def __init__(self, on_percent=None, on_end=None):
+		self.on_percent, self.on_end = on_percent, on_end
+		self.target = self.shown = 0
+		self.closing = threading.Event()
+		self.stopped = threading.Event()
+		self.thread = threading.Thread(target=self._run, name="githubForNVDAprogress", daemon=True)
+		self.thread.start()
+
+	def set(self, percent):
+		self.target = max(self.target, min(100, int(percent)))
+
+	def finish(self, succeeded=True):
+		if succeeded:
+			self.target = 100
+			self.closing.set()  # stops once every percent has been heard
+		else:
+			self.stopped.set()
+
+	def wait(self):
+		self.thread.join(15)
+
+	def _run(self):
+		# Written to the NVDA log, so that a problem with the sounds can be traced.
+		log.info("GitHub for NVDA: progress sounds started, beep setting %s" % bool(get_pref("uploadProgressBeep")))
+		while not self.stopped.wait(self.STEP):
+			if self.shown >= self.target:
+				if self.closing.is_set():
+					break
+				continue
+			self.shown += 1
+			try:
+				if get_pref("uploadProgressBeep"):
+					tones.beep(220 + self.shown * 10, 50)  # climbs from low to high
+				if self.shown % 10 == 0:
+					say(_("{percent} percent").format(percent=self.shown))
+				if self.on_percent:
+					self.on_percent(self.shown)
+			except Exception:
+				log.debugWarning("GitHub for NVDA: progress report failed", exc_info=True)
+		log.info("GitHub for NVDA: progress sounds ended at %d percent" % self.shown)
+		if self.on_end:
+			self.on_end()
+
+
 class ProgressDialog(AccessibleDialog):
 	"""A small window with a progress bar, for uploads that take a while.
 
@@ -1675,14 +1768,10 @@ class ProgressDialog(AccessibleDialog):
 	itself when the work is finished. Cancel (or Escape) only asks the work to stop; it stops at the next
 	safe point."""
 
-	STEP_MS = 50
-
 	def __init__(self, parent, title, first_text):
 		super().__init__(parent, title, resizable=False)
 		self.cancel_event = threading.Event()
-		self._finished = False
-		self._target = 0
-		self._shown = 0
+		self._finished = self._closed = False
 		self._last_text = ""
 		sizer = wx.BoxSizer(wx.VERTICAL)
 		self.label = wx.StaticText(self, label=first_text)
@@ -1695,44 +1784,33 @@ class ProgressDialog(AccessibleDialog):
 		self.layout(sizer, fit=True, focus=self.gauge)
 		self._handle = self.gauge.GetHandle()
 		own_progress_bars.add(self._handle)
-		self._timer = wx.Timer(self)
-		self.Bind(wx.EVT_TIMER, self._step, self._timer)
-		self._timer.Start(self.STEP_MS)
+		self.voice = ProgressVoice(
+			on_percent=lambda percent: wx.CallAfter(self._set_gauge, percent),
+			on_end=lambda: wx.CallAfter(self._close),
+		)
 
 	def post(self, percent, text):
 		"""Thread-safe: show this progress."""
-		wx.CallAfter(self._update, percent, text)
+		if not self._finished:
+			self.voice.set(percent)
+		wx.CallAfter(self._update, text)
 
-	def _update(self, percent, text):
+	def _update(self, text):
 		if self._dead or self._finished:
 			return
-		self._target = max(self._target, min(100, int(percent)))
 		if text and text != self._last_text:
 			self._last_text = text
 			self.label.SetLabel(escape_label(text))  # a file name with "&" must not turn into an access key
 			self.Layout()
 
-	def _beep(self, pitch, length):
-		if get_pref("uploadProgressBeep"):
-			try:
-				tones.beep(pitch, length)
-			except Exception:
-				log.debugWarning("GitHub for NVDA: beep failed", exc_info=True)
-
-	def _step(self, event):
-		if self._dead:
-			return
-		if self._shown < self._target:
-			self._shown += 1
-			self.gauge.SetValue(self._shown)
-			self._beep(220 + self._shown * 10, 30)  # climbs from low to high
-			if self._shown % 10 == 0:
-				say(_("{percent} percent").format(percent=self._shown))
-		elif self._finished:
-			self._close()
+	def _set_gauge(self, percent):
+		if not self._dead and not self._closed:
+			self.gauge.SetValue(percent)
 
 	def _close(self):
-		self._timer.Stop()
+		if self._dead or self._closed:
+			return
+		self._closed = True
 		own_progress_bars.discard(self._handle)
 		self.EndModal(wx.ID_OK)
 
@@ -1750,9 +1828,9 @@ class ProgressDialog(AccessibleDialog):
 		if self._dead:
 			return
 		self._finished = True
-		if succeeded and not self.cancel_event.is_set():
-			self._target = 100  # the window closes once the bar has got there
-		else:
+		succeeded = succeeded and not self.cancel_event.is_set()
+		self.voice.finish(succeeded)
+		if not succeeded:
 			self._close()
 
 
@@ -2139,14 +2217,33 @@ def current_version():
 
 def whats_new_text():
 	return _(
-		"""What's New
+		"""What's New in Version 20261226
 
--While files upload, there is now a beep for every percent, and every ten percent is spoken.
-The progress of a large file moves while it is being sent.
+New features
 
--In Search Public Repositories you can now open a repository or its README, open it in the browser, add or remove a bookmark, star or unstar, fork, copy its links and download it, straight from the results.
+- Activity notifications: you can now be informed of new stars, release downloads, issues, comments, pull requests, forks and followers. You may choose which of these you receive in the add-on settings.
 
--This window has a "Don't show again" check box and a Copy What's New button.
+- Developer notifications: announcements from the developer are now delivered to you, and may include link buttons and text styling.
+
+- Feedback: you may send feedback to the developer from the main menu. The text is encrypted, and the developer can reply to you privately.
+
+- Merge conflicts: conflicts in a pull request can now be resolved within the add-on.
+
+- Commit history: a recent commit can be deleted, and the history of a branch can be cleared. Write access is required.
+
+- Detailed log: a log of the add-on's activity is now recorded in the NVDA log to assist in reporting problems. You may turn it off in the add-on settings.
+
+Improvements
+
+- Watched Repositories now allows you to open a repository, its issues and its pull requests.
+
+- Uploads and downloads now provide a beep for every percent and a spoken report every ten percent.
+
+- All notifications now use your chosen notification sound.
+
+- Download Counts offers additional sort orders and a clearer details page.
+
+- The repository menu items are now named Rename Repository and Delete Repository.
 
 Thank you for using githubForNVDA.
 Questions and bug reports:

@@ -1650,6 +1650,19 @@ def show_repo_invitations(parent):
 
 
 def show_watching(parent):
+	from .repos import open_repo, permissions
+	from .conversation import show_issues, show_pulls
+
+	def _open(dlg, r):
+		open_repo(dlg, r["full_name"])
+
+	def _issues(dlg, r):
+		show_issues(dlg, r["full_name"], permissions(r)[0])
+
+	def _pulls(dlg, r):
+		branch = r.get("default_branch", "")
+		show_pulls(dlg, r["full_name"], branch, branch, permissions(r)[0])
+
 	def fetch(page, selections):
 		return gh("GET", "/user/subscriptions", params=_page_params(page))
 
@@ -1658,6 +1671,9 @@ def show_watching(parent):
 			_do(dlg, lambda: gh("DELETE", f"/repos/{r['full_name']}/subscription"), _("You no longer watch it."), _("Could not unwatch."), "notifications")
 
 	actions = [
+		(_("&Open Repository"), lambda d, r: _open(d, r)),
+		(_("&Issues"), lambda d, r: _issues(d, r)),
+		(_("&Pull Requests"), lambda d, r: _pulls(d, r)),
 		(_("Open in &Browser"), lambda d, r: open_url(r.get("html_url"))),
 		(_("&Unwatch"), unwatch),
 	]

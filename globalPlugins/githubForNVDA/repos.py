@@ -13,6 +13,7 @@ import os
 import re
 import time
 import ui
+import tones
 import wx
 import zipfile
 from collections import namedtuple
@@ -53,6 +54,7 @@ from .core import (
 	run_async,
 	run_parallel,
 	run_with_progress,
+	ProgressVoice,
 	safe_filename,
 	say,
 	show_modal,
@@ -249,19 +251,29 @@ def download_file(url, name, accept=None, params=None, done=None):
 			total = int(response.headers.get("Content-Length") or 0)
 		except ValueError:
 			total = 0
-		received, next_mark = 0, 25
+		received, last_note = 0, 0.0
+		voice = ProgressVoice()
+		ok = False
 		try:
 			with open(destination, "wb") as f:
 				for chunk in response.iter_content(65536):
 					f.write(chunk)
 					received += len(chunk)
-					if total and next_mark < 100 and received * 100 // total >= next_mark:
-						say(_("{percent} percent").format(percent=next_mark))
-						next_mark += 25
+					if total:
+						voice.set(received * 100 // total)
+					elif time.time() - last_note >= 1:
+						# GitHub does not say how big a ZIP will be: a beep and the size so far instead.
+						last_note = time.time()
+						if get_pref("uploadProgressBeep"):
+							tones.beep(600, 30)
+						say(_("{size} downloaded").format(size=format_size(received)))
+			ok = True
 		except Exception as e:
 			return Result(-2, _("The file could not be saved: {error}").format(error=e), {})
 		finally:
 			response.close()
+			voice.finish(ok and bool(total))
+			voice.wait()  # the last percent is heard before "Download complete"
 		return Result(200, destination, {})
 
 	def finished(res):
@@ -361,7 +373,7 @@ def show_bookmarks(parent):
 	]
 	show_modal(PagedListDialog(
 		parent, _("Bookmarked Repositories"), fetch, lambda n: n, actions,
-		empty=_("You have no bookmarks. Open a repository and choose Add Bookmark."),
+		empty=_("You have no bookmarks. Press the Applications key on a repository in My Repositories or in search results, and choose Add Bookmark."),
 	))
 
 
@@ -461,7 +473,10 @@ def show_commits(parent, full, ref="", path=""):
 		(_("&View Commit"), lambda d, c: show_commit(d, full, c["sha"])),
 		(_("Copy &SHA"), lambda d, c: copy_to_clipboard(c["sha"], _("Commit SHA copied."))),
 		(_("Open in &Browser"), lambda d, c: open_url(c.get("html_url"))),
+		(_("&Delete From History"), lambda d, c: delete_commit(d, full, ref, c)),
+		(_("C&lear All History"), lambda d, c: clear_history(d, full, ref), False),
 	]
+	from .history import clear_history, delete_commit
 	branch = ref or _("default branch")
 	if path:
 		title = _("Commits for {path} on {branch}").format(path=path, branch=branch)
@@ -1375,11 +1390,11 @@ class ItemActions:
 				return Result(-1, None, {})
 			destination = unique_path(downloads_dir(), safe_filename(entry["name"]) + ".zip")
 			failed = 0
+			voice = ProgressVoice()
 			try:
 				with zipfile.ZipFile(destination, "w", zipfile.ZIP_DEFLATED) as archive:
 					for number, item in enumerate(items, 1):
-						if len(items) > 20 and number % 20 == 0:
-							say(_("{number} of {total} files").format(number=number, total=len(items)))
+						voice.set((number - 1) * 100 // len(items))
 						blob = gh(
 							"GET", f"/repos/{full}/git/blobs/{item['sha']}",
 							accept="application/vnd.github.raw+json", binary=True, timeout=60,
@@ -1390,7 +1405,10 @@ class ItemActions:
 						inside = entry["name"] + item["path"][len(root):]
 						archive.writestr(inside, blob.data)
 			except Exception as e:
+				voice.finish(False)
 				return Result(-2, _("The ZIP file could not be saved: {error}").format(error=e), {})
+			voice.finish()
+			voice.wait()
 			return Result(200, (destination, len(items) - failed, failed), {})
 
 		def done(res):
@@ -1969,11 +1987,11 @@ class RepoActions:
 		"""The repository menu, in the order GitHub for NVDA documents it."""
 		entries = [
 			(_("&Open Repository"), self.open),
-			(_("Re&name"), self.rename),
+			(_("Re&name Repository"), self.rename),
 			(_("Edit &Description"), self.edit_description),
 			(_("Edit &Topics"), self.edit_topics),
 			(_("Edit &Website Address"), self.edit_homepage),
-			(_("De&lete"), self.delete),
+			(_("De&lete Repository"), self.delete),
 			(_("Open in &Browser"), self.open_in_browser),
 			(_("View &README"), self.view_readme),
 			(_("&Edit README"), self.edit_readme),

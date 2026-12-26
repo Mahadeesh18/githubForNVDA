@@ -32,15 +32,20 @@ def _numbers(version):
 
 def _fetch():
 	"""Returns (problem, version, download url). version is None when there is nothing newer."""
-	res = gh("GET", f"/repos/{REPO}/releases/latest")
+	res = gh("GET", f"/repos/{REPO}/releases", params={"per_page": 50})
 	if res.code == 404:
 		return None, None, None
 	if not res.ok:
 		return res.message, None, None
-	tag = res.data.get("tag_name", "")
+	stable = [r for r in res.data if not r.get("draft") and not r.get("prerelease")]
+	if not stable:
+		return None, None, None
+	# The highest version, whatever order the releases were made in.
+	newest = max(stable, key=lambda r: _numbers(r.get("tag_name", "")))
+	tag = newest.get("tag_name", "")
 	if _numbers(tag) <= _numbers(current_version()):
 		return None, None, None
-	for asset in res.data.get("assets", []):
+	for asset in newest.get("assets", []):
 		if asset.get("name", "").lower().endswith(".nvda-addon"):
 			return None, tag, asset["browser_download_url"]
 	return _("The new release has no add-on file."), None, None
@@ -111,6 +116,8 @@ def check(manual=False):
 				say(problem or _("You have the latest version."))
 			return
 		text = _("Version {version} of GitHub for NVDA is available. Install it now?").format(version=version)
+		from .notify import alert_sound
+		alert_sound()
 		if gui.messageBox(text, _("Update available"), wx.YES_NO) == wx.YES:
 			_busy = True
 			say(_("Downloading the update."))
