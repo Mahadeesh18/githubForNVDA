@@ -48,9 +48,22 @@ jobs:
               if (payload.comment.user.type === 'Bot') return;
               const raw = (payload.comment.body || '').trim();
               const lower = raw.toLowerCase();
+              const tamil = /[\u0B80-\u0BFF]/.test(raw);
               const addressBot = lower.includes("mahadeesh's assistant") || lower.includes("mahadeesh assistant") || /\bbot\b/.test(lower) || /\bassistant\b/.test(lower);
               const onlyGreeting = /^[\s!,.?]*(hi|hello|hey|ping|vanakkam|vanakam|namaste|namaskar|hai|வணக்கம்|नमस्ते)[\s!,.?]*$/i.test(raw);
+              const isQuestion = raw.includes('?') || /^(what|why|how|who|when|where|which|can|do|does|is|are|will|would|should|could|என்ன|எப்படி|ஏன்|யார்|எப்போது|எங்கே|எது|முடியுமா|வேணுமா|என்ன வேலை)/i.test(raw.trim());
               if (addressBot || onlyGreeting) {
-                await reply(`Hello @${payload.comment.user.login}! 👋 **${BOT_NAME}** is here. Ask me naturally — no special command needed.`);
+                const body = tamil
+                  ? `வணக்கம் @${payload.comment.user.login}! 👋 **${BOT_NAME}** இங்கே இருக்கிறது. தேவையானதை சாதாரணமா சொல்லுங்கள் — command தேவையில்லை.`
+                  : `Hello @${payload.comment.user.login}! 👋 **${BOT_NAME}** is here. Ask me naturally — no special command needed.`;
+                await reply(body);
+                return;
+              }
+              if (isQuestion) {
+                const body = tamil
+                  ? `வணக்கம் @${payload.comment.user.login}! நான் **${BOT_NAME}**. இப்போ புது issue-க்கு welcome சொல்வேன், issue முடிந்து close ஆனா congratulations சொல்வேன். முழுமையான AI பதில்கள் விரைவில் வரும்.`
+                  : `Hello @${payload.comment.user.login}! I'm **${BOT_NAME}**. Right now I automatically welcome new issues and congratulate when issues are completed. Smarter answers are coming soon.`;
+                await reply(body);
+                return;
               }
             }
