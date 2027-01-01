@@ -1,0 +1,84 @@
+name: Owner Updates
+
+on:
+  issues:
+  issue_comment:
+  pull_request:
+    types: [opened, edited, closed, reopened, synchronize, assigned, unassigned, labeled, unlabeled, locked, unlocked, milestoned, demilestoned, ready_for_review, review_requested, review_request_removed, auto_merge_enabled, auto_merge_disabled, converted_to_draft, enqueued, dequeued]
+  pull_request_review:
+    types: [submitted, edited, dismissed]
+  pull_request_review_comment:
+    types: [created, edited, deleted]
+  push:
+  create:
+  delete:
+  release:
+    types: [published, unpublished, created, edited, deleted, prereleased, released]
+  watch:
+    types: [started]
+  discussion:
+    types: [created, edited, deleted, transferred, pinned, unpinned, labeled, unlabeled, locked, unlocked, category_changed, answered, unanswered]
+  discussion_comment:
+    types: [created, edited, deleted]
+  gollum:
+
+permissions:
+  contents: read
+
+jobs:
+  notify-owner:
+    if: github.actor != 'github-actions[bot]'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Send private GitHub notification to owner
+        uses: actions/github-script@v7
+        with:
+          github-token: ${{ secrets.OWNER_TOKEN }}
+          script: |
+            const CENTRAL_OWNER = 'Mahadeesh18';
+            const CENTRAL_REPO = 'githubBot';
+            const CENTRAL_ISSUE = 2;
+            const repo = context.repo.repo;
+            const event = context.eventName;
+            const p = context.payload;
+            if (repo === CENTRAL_REPO && p.issue && p.issue.number === CENTRAL_ISSUE && (event === 'issue_comment' || event === 'issues')) return;
+            if (p.comment && p.comment.user && p.comment.user.type === 'Bot') return;
+            if (p.issue && p.issue.user && p.issue.user.type === 'Bot' && event === 'issues') return;
+            if (p.pull_request && p.pull_request.user && p.pull_request.user.type === 'Bot' && event === 'pull_request') return;
+            const actor = p.sender ? p.sender.login : 'unknown';
+            const snip = (s) => String(s || '').replace(/\s+/g, ' ').slice(0, 300);
+            let line = '';
+            if (event === 'issues') {
+              line = `📌 **Issue ${p.action}** in \`${repo}\`: [#${p.issue.number} ${p.issue.title}](${p.issue.html_url}) by @${p.issue.user.login}`;
+            } else if (event === 'issue_comment') {
+              line = `💬 **Comment ${p.action}** on [#${p.issue.number} ${p.issue.title}](${p.issue.html_url}) in \`${repo}\` by @${p.comment.user.login}: ${snip(p.comment.body)}`;
+            } else if (event === 'pull_request') {
+              line = `🔀 **PR ${p.action}** in \`${repo}\`: [#${p.pull_request.number} ${p.pull_request.title}](${p.pull_request.html_url}) by @${p.pull_request.user.login}`;
+            } else if (event === 'pull_request_review') {
+              line = `✅ **PR review ${p.action}** in \`${repo}\` by @${p.review.user.login}: ${p.pull_request.title} — ${p.review.html_url}`;
+            } else if (event === 'pull_request_review_comment') {
+              line = `💬 **PR review comment ${p.action}** in \`${repo}\` by @${p.comment.user.login}: ${snip(p.comment.body)} — ${p.comment.html_url}`;
+            } else if (event === 'push') {
+              const commits = (p.commits || []).map(c => `- ${(c.message || '').split('\n')[0]}`).slice(0, 5).join('\n');
+              line = `🚀 **Push** to \`${repo}\` (\`${p.ref}\`) by @${actor}:\n${commits}`;
+            } else if (event === 'create' || event === 'delete') {
+              line = `${event === 'create' ? '🌿' : '🗑️'} **${p.ref_type} ${event}d** in \`${repo}\`: \`${p.ref}\` by @${actor}`;
+            } else if (event === 'release') {
+              line = `📦 **Release ${p.action}** in \`${repo}\`: [${p.release.name || p.release.tag_name}](${p.release.html_url}) by @${actor}`;
+            } else if (event === 'watch') {
+              line = `⭐ **Repository starred** by @${actor} (${repo})`;
+            } else if (event === 'discussion') {
+              line = `💭 **Discussion ${p.action}** in \`${repo}\`: ${p.discussion.title} — ${p.discussion.html_url} by @${actor}`;
+            } else if (event === 'discussion_comment') {
+              line = `💬 **Discussion comment ${p.action}** in \`${repo}\` by @${p.comment.user.login}: ${snip(p.comment.body)} — ${p.comment.html_url}`;
+            } else if (event === 'gollum') {
+              line = `📝 **Wiki updated** in \`${repo}\` by @${actor}: ${(p.pages || []).map(x => x.page_name).join(', ')}`;
+            } else {
+              line = `🔔 **${event}** in \`${repo}\` by @${actor}`;
+            }
+            await github.rest.issues.createComment({
+              owner: CENTRAL_OWNER,
+              repo: CENTRAL_REPO,
+              issue_number: CENTRAL_ISSUE,
+              body: `@${CENTRAL_OWNER} ${line}`
+            });
