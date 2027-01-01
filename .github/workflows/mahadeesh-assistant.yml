@@ -1,0 +1,47 @@
+name: Mahadeesh's Assistant
+
+on:
+  issues:
+    types: [opened]
+  issue_comment:
+    types: [created]
+
+permissions:
+  issues: write
+  pull-requests: write
+  contents: read
+
+jobs:
+  assistant:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Reply to issue or comment
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const BOT_NAME = "Mahadeesh's Assistant";
+            const payload = context.payload;
+            if (context.eventName === 'issues' && payload.action === 'opened') {
+              if (payload.issue.user && payload.issue.user.type === 'Bot') return;
+              const who = payload.issue.user ? `@${payload.issue.user.login}` : 'there';
+              await github.rest.issues.createComment({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                issue_number: payload.issue.number,
+                body: `👋 Thanks for opening this issue, ${who}! I'm **${BOT_NAME}**. A maintainer will review it soon.`
+              });
+              return;
+            }
+            if (context.eventName === 'issue_comment' && payload.action === 'created') {
+              if (!payload.comment || !payload.comment.user) return;
+              if (payload.comment.user.type === 'Bot') return;
+              const body = (payload.comment.body || '').trim().toLowerCase();
+              if (body === '/ping' || body.startsWith('/ping ') || body === '/hello' || body.startsWith('/hello ')) {
+                await github.rest.issues.createComment({
+                  owner: context.repo.owner,
+                  repo: context.repo.repo,
+                  issue_number: payload.issue.number,
+                  body: `Hello @${payload.comment.user.login}! 👋 **${BOT_NAME}** is working.`
+                });
+              }
+            }
