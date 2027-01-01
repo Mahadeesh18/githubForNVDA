@@ -25,6 +25,8 @@ jobs:
             const BOT_NAME = "Mahadeesh's Assistant";
             const GEMINI_MODEL = "gemini-2.5-flash";
             const payload = context.payload;
+            const isOwnerUpdates = context.repo.owner === 'Mahadeesh18' && context.repo.repo === 'githubBot' && payload.issue && (payload.issue.number === 2 || payload.issue.title === 'Owner Updates (private)');
+            if (isOwnerUpdates) return;
             const MAX_INPUT = 4000;
             const clip = (s) => String(s || "").slice(0, MAX_INPUT);
 
