@@ -113,7 +113,7 @@ a { color: #0b4fb3; }
 <li>Paste your personal access token: the token field. It is the first control. Next to it are <strong>Show personal access token</strong>, which shows the token instead of hiding it, and <strong>Test personal access token</strong>, which asks GitHub whether the token works, and <strong>Create new personal access token</strong>, which opens GitHub's token page in your browser with the permissions this add-on needs already ticked. Empty the field and press OK to remove the token.</li>
 <li>Background notification check: off, or every 15 or 30 seconds, every minute, or every 2, 5, 10, 15, 30 or 60 minutes. NVDA plays a sound and speaks when something new arrives. The 15 and 30 second choices are the fastest: they ask GitHub more often than its usual advice of once a minute, but a check that finds nothing new is answered with "not modified" and does not use up your API requests. You can ask it to say what the notifications are about.</li>
 <li>Background announcements filter: announce all new notifications, or only the ones that involve you directly (assigned to you, you were mentioned, review requested, your team was mentioned, you created it, approval requested, security alerts).</li>
-<li>Notification sound: when sounds are on, choose the default sound, an alternative sound, or your own .wav file (type its path or use Choose sound file). Preview the sound plays the choice before you save.</li>
+<li>Notification sound: when sounds are on, choose GitHub Classic, GitHub Bright or GitHub Victory, or press Add your own message sound and pick an audio file (MP3, WAV and others). It then appears in the list. Press Space on the list to hear the chosen sound.</li>
 <li>Mark a notification as read when you open it</li>
 <li>Wrap long lines when viewing files</li>
 <li>Download folder</li>
@@ -275,9 +275,11 @@ a { color: #0b4fb3; }
 <p>A notification from the developer can have a title, a message and buttons that open links in your browser.</p>
 <p>The add-on can tell you about stars, release downloads, issues, comments, pull requests, forks and followers. Choose them in the add-on settings. GitHub can take some minutes to report them.</p>
 <p>In a commit history, Delete From History removes one recent commit, and Clear All History replaces the history of the whole branch with one commit. Both rewrite history and need write access.</p>
-<p>Send Feedback to Developer in the main menu sends your text encrypted, so only the developer can read it. GitHub shows that your account sent something. A reply, like a notification from the developer, opens by itself within a few minutes while NVDA is running.</p>
-<h2 id="downloads">Download Counts and updates</h2>
-<p>Download Counts in the main menu shows how often the release files of repositories you add have been downloaded. Press Enter for details and Delete to remove a repository. The details window has a Copy Details button. The sort order and how often to check in the background are in NVDA Settings, GitHub for NVDA.</p>
+<p>Send Feedback to Developer in the main menu sends your text encrypted, so only the developer can read it. GitHub shows that your account sent something. Notifications and replies from the developer are announced when they arrive and open when you open the main menu.</p>
+<p>In NVDA Settings, GitHub for NVDA, you can press Sign in with GitHub, enter the shown code on GitHub and choose Authorize, or paste a personal access token instead. Some organizations must approve the app before their repositories can be used by signing in; a token works without that approval.</p>
+<p>You can sign in with GitHub or with a personal access token (recommended). The add-on settings also let you choose Tamil as the language, choose when developer notifications are announced, and turn the log files on or off. The logs are in the githubForNVDA folder inside your NVDA settings folder.</p>
+<h2 id="downloads">Repository Monitor and updates</h2>
+<p>Repository Monitor in the main menu shows how often the release files of repositories you add have been downloaded. Press Enter for details and Delete to remove a repository. The details window has a Copy Details button. The sort order and how often to check in the background are in NVDA Settings, GitHub for NVDA.</p>
 <p>The add-on checks GitHub for a new version when NVDA starts and asks before installing it. In NVDA Settings, GitHub for NVDA, you can turn this check off or press Check for updates.</p>
 <h2 id="contact">Contact to Developer</h2>
 <p>If you face any bugs or issues, or have a suggestion for GitHub for NVDA, please contact me:</p>
