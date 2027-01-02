@@ -1,10 +1,3 @@
-# GitHub for NVDA
-# Copyright (C) 2025-2026 Mahadeesh and contributors
-# This file is covered by the GNU General Public License, version 2.
-# See the file LICENSE for more details.
-
-"""Pure helper functions: no network, no GUI. Everything here can be unit tested outside NVDA."""
-
 import addonHandler
 import api
 import base64
@@ -21,6 +14,9 @@ import re
 import requests
 import threading
 import time
+import traceback
+import sys
+import logging
 import tones
 import ui
 import webbrowser
@@ -33,17 +29,199 @@ from logHandler import log
 
 addonHandler.initTranslation()
 
+DATA_FOLDER = os.path.join(str(globalVars.appArgs.configPath), "githubForNVDA")
+LOG_FOLDER = os.path.join(DATA_FOLDER, "logs")
+LANGUAGE_FILE = os.path.join(DATA_FOLDER, "language.txt")
 
-# ----------------------------------------------------------------------
-# logic.py: Pure helper functions: no network, no GUI.
-# ----------------------------------------------------------------------
 
-# ----------------------------------------------------------------------
-# Formatting
-# ----------------------------------------------------------------------
+def _move_old_folder():
+	old = os.path.join(str(globalVars.appArgs.configPath), "github_for_nvda")
+	if not os.path.isdir(old):
+		return
+	try:
+		if not os.path.exists(DATA_FOLDER):
+			os.rename(old, DATA_FOLDER)
+			return
+		for name in os.listdir(old):
+			if not os.path.exists(os.path.join(DATA_FOLDER, name)):
+				os.rename(os.path.join(old, name), os.path.join(DATA_FOLDER, name))
+		if not os.listdir(old):
+			os.rmdir(old)
+	except OSError:
+		log.error("GitHub for NVDA: the old data folder could not be moved", exc_info=True)
+
+
+_move_old_folder()
+
+
+def _move_language_file():
+	old = os.path.join(str(globalVars.appArgs.configPath), "githubForNVDA_language.txt")
+	if not os.path.isfile(old):
+		return
+	try:
+		os.makedirs(DATA_FOLDER, exist_ok=True)
+		if os.path.exists(LANGUAGE_FILE):
+			os.remove(old)
+		else:
+			os.rename(old, LANGUAGE_FILE)
+	except OSError:
+		log.error("GitHub for NVDA: the language file could not be moved", exc_info=True)
+
+
+_move_language_file()
+
+
+LANGUAGES = [("en", "English"), ("ta", "தமிழ்")]
+
+
+def chosen_language():
+	try:
+		with open(LANGUAGE_FILE, encoding="utf-8") as f:
+			return f.read().strip() or "en"
+	except OSError:
+		return "en"
+
+
+def save_language(code):
+	try:
+		os.makedirs(DATA_FOLDER, exist_ok=True)
+		with open(LANGUAGE_FILE, "w", encoding="utf-8") as f:
+			f.write(code)
+	except OSError:
+		log.error("GitHub for NVDA: the language could not be saved", exc_info=True)
+
+
+def _load_words():
+	path = os.path.join(os.path.dirname(__file__), "languages", chosen_language() + ".json")
+	try:
+		with open(path, encoding="utf-8") as f:
+			return json.load(f)
+	except (OSError, ValueError):
+		return {}
+
+
+_nvda_words = _
+_words = {}
+
+
+_retranslators = []
+
+
+def apply_language():
+	_words.clear()
+	_words.update(_load_words())
+	for rebuild in _retranslators:
+		rebuild()
+	log.info("GitHub for NVDA: language %s, %d texts loaded" % (chosen_language(), len(_words)))
+
+
+apply_language()
+
+
+def _(text):
+	return _words.get(text) or _nvda_words(text)
+
+
+_log_lock = threading.Lock()
+
+
+def diary(message, problem=False):
+	try:
+		if not get_pref("detailedLogOn"):
+			return
+	except Exception:
+		log.debugWarning("GitHub for NVDA: log setting not ready", exc_info=True)
+	try:
+		now = time.localtime()
+		day = time.strftime("%Y-%m-%d", now)
+		line = "%s  %s%s\n" % (time.strftime("%I:%M:%S %p", now), "PROBLEM: " if problem else "", message)
+		with _log_lock:
+			if not os.path.isdir(LOG_FOLDER):
+				os.makedirs(LOG_FOLDER)
+			names = ["All activity %s.txt" % day] + (["Problems %s.txt" % day] if problem else [])
+			for name in names:
+				with open(os.path.join(LOG_FOLDER, name), "a", encoding="utf-8") as f:
+					f.write(line)
+	except Exception:
+		log.debugWarning("GitHub for NVDA: could not write the log file", exc_info=True)
+
+
+def clean_old_logs(days=14):
+	try:
+		for name in os.listdir(LOG_FOLDER):
+			path = os.path.join(LOG_FOLDER, name)
+			if name.startswith(("All activity ", "Problems ")) and time.time() - os.path.getmtime(path) > days * 86400:
+				os.remove(path)
+	except OSError:
+		pass
+
+
+def open_log_folder():
+	diary("You opened the log folder.")
+	os.makedirs(LOG_FOLDER, exist_ok=True)
+	os.startfile(LOG_FOLDER)
+
+
+_HERE = os.path.dirname(os.path.abspath(__file__))
+_PLUMBING = {"gh", "_gh", "cached_get", "gh_paged", "_get", "_need", "_send", "where_in_code", "diary"}
+
+
+def _place(filename, line, function):
+	return "file %s, line %d, in %s" % (os.path.basename(filename), line, function)
+
+
+def where_in_code():
+	frame = sys._getframe(1)
+	while frame:
+		code = frame.f_code
+		if os.path.abspath(code.co_filename).startswith(_HERE) and code.co_name not in _PLUMBING:
+			return _place(code.co_filename, frame.f_lineno, code.co_name)
+		frame = frame.f_back
+	return "not known"
+
+
+def trace_lines(error):
+	found = [f for f in traceback.extract_tb(error.__traceback__) if os.path.abspath(f.filename).startswith(_HERE)]
+	return "".join("\n      Where: " + _place(f.filename, f.lineno, f.name) for f in found)
+
+
+class ProblemRecorder(logging.Handler):
+	def emit(self, record):
+		try:
+			if not os.path.abspath(record.pathname).startswith(_HERE):
+				return
+			text = "%s\n      Where: %s" % (record.getMessage(), _place(record.pathname, record.lineno, record.funcName))
+			if record.exc_info and record.exc_info[1]:
+				error = record.exc_info[1]
+				text += "\n      Error: %s: %s%s" % (type(error).__name__, error, trace_lines(error))
+			diary(text, True)
+		except Exception:
+			self.handleError(record)
+
+
+problem_recorder = ProblemRecorder(logging.ERROR)
+
+
+def request_story(method, path, code):
+	"""A GitHub request in plain English, and whether it is a problem."""
+	doing = {"GET": "read", "POST": "create or send", "PUT": "save", "PATCH": "change", "DELETE": "delete"}.get(method, method)
+	what = "Asked GitHub to %s something (%s)." % (doing, path)
+	if 200 <= code < 300 or (code == 404 and method == "GET"):
+		return what + (" It worked." if code != 404 else " GitHub says it does not exist."), False
+	reasons = {
+		0: "GitHub could not be reached. Check your internet connection.",
+		401: "Your sign in is no longer valid. Sign in again in the add-on settings.",
+		403: "GitHub refused. You may not have permission, an organization may not have allowed this app, "
+			"or you asked too many times. Wait a few minutes and try again.",
+		404: "GitHub could not find it. It may be deleted, private, or your account may not have access.",
+		409: "It clashes with a change made by someone else. Refresh and try again.",
+		422: "GitHub did not accept what was entered. Check the text you typed.",
+	}
+	reason = reasons.get(code, "GitHub has a temporary problem. Try again later." if code >= 500 else "The request failed.")
+	return "%s It did not work. Reason: %s (Code %s)" % (what, reason, code), True
+
 
 def format_size(num):
-	"""Return a human readable size such as '1.5 MB'."""
 	try:
 		value = float(num or 0)
 	except (TypeError, ValueError):
@@ -55,16 +233,14 @@ def format_size(num):
 		value /= 1024
 		if value < 1024 or unit == "GB":
 			return f"{value:.1f} {unit}"
-	return f"{value:.1f} GB"  # pragma: no cover - loop always returns
+	return f"{value:.1f} GB"
 
 
 def format_date(iso_str):
-	"""'2026-10-09T10:20:30Z' -> '2026-10-09'. Empty input gives 'unknown'."""
 	return (iso_str or "")[:10] or _("unknown")
 
 
 def format_datetime(iso_str):
-	"""Return a long date such as '09 October 2026 at 10:20 AM' (UTC)."""
 	if not iso_str:
 		return _("unknown")
 	try:
@@ -75,7 +251,6 @@ def format_datetime(iso_str):
 
 
 def truncate(text, limit, note=""):
-	"""Cut text to `limit` characters and append `note` when shortened."""
 	text = text or ""
 	if len(text) <= limit:
 		return text
@@ -83,16 +258,11 @@ def truncate(text, limit, note=""):
 
 
 def tail(text, limit, note=""):
-	"""Keep the last `limit` characters (useful for build logs)."""
 	text = text or ""
 	if len(text) <= limit:
 		return text
 	return note + text[-limit:]
 
-
-# ----------------------------------------------------------------------
-# File names
-# ----------------------------------------------------------------------
 
 _RESERVED_NAMES = {
 	"CON", "PRN", "AUX", "NUL",
@@ -102,7 +272,6 @@ _RESERVED_NAMES = {
 
 
 def safe_filename(name):
-	"""Make a string usable as a Windows file name."""
 	name = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", str(name)).strip(" .")
 	if not name:
 		return "download"
@@ -112,7 +281,6 @@ def safe_filename(name):
 
 
 def unique_path(folder, name):
-	"""Return folder/name, adding ' (1)', ' (2)'... if it already exists."""
 	base, ext = os.path.splitext(name)
 	path = os.path.join(folder, name)
 	n = 1
@@ -122,20 +290,9 @@ def unique_path(folder, name):
 	return path
 
 
-# ----------------------------------------------------------------------
-# GitHub links
-# ----------------------------------------------------------------------
-
 GitHubRef = namedtuple("GitHubRef", "kind owner repo number rest")
-GitHubRef.__doc__ = """A parsed GitHub address.
-
-kind is one of: repo, user, issue, pull, commit, blob, tree, run.
-number holds the issue/pull/run number or the commit hash.
-rest holds the path segments after blob/tree (branch and file path).
-"""
 GitHubRef.full_name = property(lambda self: f"{self.owner}/{self.repo}" if self.repo else self.owner)
 
-# First path segments on github.com that are not user or organisation names.
 RESERVED_OWNERS = frozenset({
 	"about", "apps", "codespaces", "collections", "contact", "customer-stories", "events", "explore",
 	"features", "issues", "login", "logout", "marketplace", "new", "notifications", "orgs", "pricing",
@@ -151,10 +308,6 @@ def _clean_repo_name(name):
 
 
 def parse_github_link(text):
-	"""Understand what a pasted GitHub address or 'owner/repo' points at.
-
-	Returns a GitHubRef or None.
-	"""
 	text = (text or "").strip().strip("<>\"'")
 	if not text:
 		return None
@@ -194,7 +347,6 @@ def parse_github_link(text):
 
 
 def parse_repo_reference(text):
-	"""'owner/repo' or any github.com link inside a repository -> 'owner/repo'."""
 	ref = parse_github_link(text)
 	if ref and ref.kind != "user":
 		return ref.full_name
@@ -202,17 +354,11 @@ def parse_repo_reference(text):
 
 
 def repo_from_api_url(url):
-	"""'https://api.github.com/repos/o/r/issues/3' -> 'o/r'."""
 	match = re.search(r"/repos/([^/]+/[^/?#]+)", url or "")
 	return match.group(1) if match else ""
 
 
-# ----------------------------------------------------------------------
-# Paging
-# ----------------------------------------------------------------------
-
 def parse_link_header(header):
-	"""Parse an HTTP Link header into {rel: url}."""
 	links = {}
 	for match in re.finditer(r'<([^>]+)>\s*;\s*rel="([^"]+)"', header or ""):
 		links[match.group(2)] = match.group(1)
@@ -224,7 +370,6 @@ def has_next_page(headers):
 
 
 def last_page(headers, fallback=None):
-	"""Number of the last page according to the Link header."""
 	url = parse_link_header((headers or {}).get("Link", "")).get("last")
 	if url:
 		match = re.search(r"[?&]page=(\d+)", url)
@@ -233,12 +378,7 @@ def last_page(headers, fallback=None):
 	return fallback
 
 
-# ----------------------------------------------------------------------
-# Errors
-# ----------------------------------------------------------------------
-
 def error_text(code, data=None, headers=None):
-	"""Turn a failed API call into a short sentence that is pleasant to hear."""
 	headers = headers or {}
 	detail = ""
 	if isinstance(data, dict):
@@ -255,9 +395,8 @@ def error_text(code, data=None, headers=None):
 	elif isinstance(data, str) and code in (0, -2, -9):
 		detail = data
 	if code == -2:
-		return detail or _("A file on this computer could not be read or written.")  # a ready-made sentence
+		return detail or _("A file on this computer could not be read or written.")
 	if code == -9:
-		# A bug or an unexpected condition inside the add-on, never a GitHub or network problem.
 		return (
 			_("Something unexpected went wrong inside the add-on.")
 			+ (" " + _("Reason: {reason}.").format(reason=truncate(detail, 160).rstrip(".")) if detail else "")
@@ -319,15 +458,7 @@ def error_text(code, data=None, headers=None):
 	return _("GitHub error {code}.").format(code=code) + (" " + detail if detail else "")
 
 
-# ----------------------------------------------------------------------
-# Access keys (Alt+letter)
-# ----------------------------------------------------------------------
-
 def parse_label(label):
-	"""Split a wx label into (plain text, index of the access key or -1).
-
-	'&&' is a literal ampersand and ends up as '&' in the plain text.
-	"""
 	plain = []
 	mark = -1
 	i = 0
@@ -350,7 +481,6 @@ def parse_label(label):
 
 
 def build_label(plain, mark=-1):
-	"""Inverse of parse_label."""
 	out = []
 	for index, char in enumerate(plain):
 		if char == "&":
@@ -363,12 +493,10 @@ def build_label(plain, mark=-1):
 
 
 def escape_label(text):
-	"""Escape '&' so arbitrary text is not mistaken for an access key."""
 	return str(text).replace("&", "&&")
 
 
 def strip_mnemonic(label):
-	"""Return a label without access key markers, ready to be spoken."""
 	return parse_label(label)[0]
 
 
@@ -388,13 +516,6 @@ def _pick_key(plain, used):
 
 
 def resolve_access_keys(labels, first=()):
-	"""Make the Alt+letter shortcuts in a group of labels unique.
-
-	The first label that asks for a letter keeps it. Later labels that ask for
-	the same letter get another unused letter from their own text, or lose the
-	shortcut if none is left. Labels without a shortcut are left alone.
-	The positions in `first` are served before all the others, so they always keep their letter.
-	"""
 	parsed = [parse_label(label) for label in labels]
 	used = set()
 	chosen = [None] * len(parsed)
@@ -419,15 +540,10 @@ def resolve_access_keys(labels, first=()):
 	return result
 
 
-# ----------------------------------------------------------------------
-# Text files
-# ----------------------------------------------------------------------
-
 Decoded = namedtuple("Decoded", "text encoding crlf editable")
 
 
 def decode_text(data):
-	"""Decode file bytes for display. Returns Decoded or None for binary data."""
 	if not data:
 		return Decoded("", "utf-8", False, True)
 	sample = data[:8192]
@@ -453,7 +569,6 @@ def decode_text(data):
 
 
 def encode_text(text, encoding="utf-8", crlf=False):
-	"""Inverse of decode_text for editable encodings."""
 	text = (text or "").replace("\r\n", "\n").replace("\r", "\n")
 	if crlf:
 		text = text.replace("\n", "\r\n")
@@ -467,7 +582,6 @@ def normalize_newlines(text):
 
 
 def split_names(text):
-	"""'a, b ,,c' -> ['a', 'b', 'c'] without duplicates, order kept."""
 	seen = set()
 	names = []
 	for part in re.split(r"[,\n]", text or ""):
@@ -479,7 +593,6 @@ def split_names(text):
 
 
 def clean_branch_name(name):
-	"""Make a typed branch name acceptable to git."""
 	name = re.sub(r"\s+", "-", (name or "").strip())
 	name = re.sub(r"[~^:?*\[\\]+", "", name)
 	name = re.sub(r"\.{2,}", ".", name)
@@ -490,10 +603,6 @@ def clean_branch_name(name):
 def line_count(text):
 	return (text or "").count("\n") + 1 if text else 0
 
-
-# ----------------------------------------------------------------------
-# tokenstore.py: Encrypted storage for the personal access token.
-# ----------------------------------------------------------------------
 
 _CRYPTPROTECT_UI_FORBIDDEN = 0x1
 
@@ -506,7 +615,6 @@ _dlls = {}
 
 
 def _windll(name):
-	"""Load a Windows DLL once. Declared argument types keep this safe on 64 bit NVDA."""
 	if name not in _dlls:
 		_dlls[name] = ctypes.WinDLL(name, use_last_error=True)
 	return _dlls[name]
@@ -553,7 +661,6 @@ def dpapi_unprotect(data):
 
 
 class TokenStore:
-	"""Load, save and delete the token. Thread safe."""
 
 	def __init__(self, directory, protect=dpapi_protect, unprotect=dpapi_unprotect):
 		self.directory = directory
@@ -566,7 +673,6 @@ class TokenStore:
 		self._warned = False
 
 	def load(self):
-		"""Return the saved token, or an empty string."""
 		with self._lock:
 			if self._cache is not None:
 				return self._cache
@@ -585,7 +691,7 @@ class TokenStore:
 				if not self._warned:
 					self._warned = True
 					log.error("GitHub for NVDA: could not read the stored token", exc_info=True)
-				return ""  # do not cache failures: a later attempt may succeed
+				return ""
 			self._cache = token
 			return token
 
@@ -613,7 +719,6 @@ class TokenStore:
 			removed_main = self._remove(self.path)
 			removed_legacy = self._remove(self.legacy_path)
 			ok = removed_main and removed_legacy
-			# If a file could not be removed, read it again next time instead of pretending it is gone.
 			self._cache = "" if ok else None
 			return ok
 
@@ -627,10 +732,6 @@ class TokenStore:
 			log.error("GitHub for NVDA: could not remove %s", path, exc_info=True)
 			return False
 
-
-# ----------------------------------------------------------------------
-# prefs.py: Add-on settings, stored in the NVDA configuration (Settings > GitHub for NVDA).
-# ----------------------------------------------------------------------
 
 SECTION = "githubForNVDA"
 
@@ -652,9 +753,11 @@ CONFIG_SPEC = {
 	"autoUpdate": "boolean(default=True)",
 	"downloadSort": "string(default='most')",
 	"announcementSeen": "string(default='')",
+	"developerDelivery": "string(default='startup')",
+	"developerAccess": "boolean(default=False)",
 	"detailedLogOn": "boolean(default=True)",
-	"activityKinds": "string(default='stars,downloads,issues,comments,pulls,forks,followers')",
-	"activitySeconds": "integer(default=900)",
+	"activityKinds": "string(default='stars,unstars,downloads,issues,closed,comments,pulls,reviews,forks,watchers,followers,unfollows,releases,pushes,members,unwatches,reviewcomments,commitcomments,branches,wiki,public')",
+	"activitySeconds": "integer(default=60)",
 	"downloadCheckSeconds": "integer(default=0)",
 }
 
@@ -676,30 +779,40 @@ DEFAULTS = {
 	"autoUpdate": True,
 	"downloadSort": "most",
 	"announcementSeen": "",
+	"developerDelivery": "startup",
+	"developerAccess": False,
 	"detailedLogOn": True,
-	"activityKinds": "stars,downloads,issues,comments,pulls,forks,followers",
-	"activitySeconds": 900,
+	"activityKinds": "stars,unstars,downloads,issues,closed,comments,pulls,reviews,forks,watchers,followers,unfollows,releases,pushes,members,unwatches,reviewcomments,commitcomments,branches,wiki,public",
+	"activitySeconds": 60,
 	"downloadCheckSeconds": 0,
 }
 
-# Seconds offered in the settings panel for background notification checks. 15 and 30 seconds are the
-# fast choices: they cost no API quota while nothing changes (GitHub answers "304 Not Modified").
 NOTIFICATION_INTERVALS = (0, 15, 30, 60, 120, 300, 600, 900, 1800, 3600)
 
-# Which new notifications are announced: everything, or only the ones that involve you directly.
 NOTIFICATION_FILTER_ALL, NOTIFICATION_FILTER_DIRECT = 0, 1
 
 
 def register_prefs():
-	"""Declare the settings. Called once when the plugin loads."""
 	config.conf.spec[SECTION] = CONFIG_SPEC
 
 
 def get_pref(key):
+	if key == "notificationSoundFile":
+		return str(_read_pref(key) or "").replace("github_for_nvda", _FOLDER)
+	return _read_pref(key)
+
+
+def _read_pref(key):
+	default = DEFAULTS[key]
 	try:
-		return config.conf[SECTION][key]
+		value = config.conf[SECTION][key]
+		if isinstance(default, bool):
+			return value.strip().lower() in ("true", "1", "yes", "on") if isinstance(value, str) else bool(value)
+		if isinstance(default, int):
+			return int(value)
+		return value
 	except Exception:
-		return DEFAULTS[key]
+		return default
 
 
 def set_pref(key, value):
@@ -710,11 +823,6 @@ def set_pref(key, value):
 
 
 def notification_seconds():
-	"""Seconds between background notification checks, 0 when they are off.
-
-	Older versions stored whole minutes in "notificationInterval"; that value is still honoured until
-	the settings are saved once.
-	"""
 	try:
 		seconds = int(get_pref("notificationSeconds") or 0)
 		if seconds > 0:
@@ -728,7 +836,6 @@ _bulk = threading.local()
 
 
 def items_per_page():
-	"""How many items one API request asks for. Lists load every page at once, so they ask for the most GitHub allows."""
 	if getattr(_bulk, "on", False):
 		return 100
 	try:
@@ -738,7 +845,6 @@ def items_per_page():
 
 
 def downloads_dir():
-	"""The folder for downloads: the configured one if usable, else Downloads."""
 	configured = str(get_pref("downloadFolder") or "").strip()
 	if configured:
 		try:
@@ -754,19 +860,12 @@ def downloads_dir():
 	return folder
 
 
-# ----------------------------------------------------------------------
-# auth.py: Where the add-on keeps its files, and the saved token.
-# ----------------------------------------------------------------------
-
-# The folder name is unchanged from earlier versions so that tokens and bookmarks
-# survive the update.
-_FOLDER = "github_for_nvda"
+_FOLDER = "githubForNVDA"
 
 _store = None
 
 
 def config_dir():
-	"""The add-on's folder inside the NVDA user configuration. Created on demand."""
 	path = os.path.join(globalVars.appArgs.configPath, _FOLDER)
 	try:
 		os.makedirs(path, exist_ok=True)
@@ -798,22 +897,16 @@ def has_token():
 	return bool(load_token())
 
 
-# ----------------------------------------------------------------------
-# ghclient.py: A small GitHub REST API client.
-# ----------------------------------------------------------------------
-
 API_ROOT = "https://api.github.com"
-UPLOADS_ROOT = "https://uploads.github.com"  # release files are uploaded here
+UPLOADS_ROOT = "https://uploads.github.com"
 USER_AGENT = "GitHubForNVDA"
 API_VERSION = "2022-11-28"
 _RETRY_STATUS = frozenset({502, 503, 504})
 
-# The most recent rate limit figures GitHub reported, per resource ("core", "search"...).
 rate_limits = {}
 
 
 class Result(namedtuple("Result", "code data headers")):
-	"""Outcome of an API call. code 0 means the network request itself failed."""
 
 	__slots__ = ()
 
@@ -830,16 +923,11 @@ class Result(namedtuple("Result", "code data headers")):
 		return has_next_page(self.headers)
 
 
-# ----------------------------------------------------------------------
-# Connection
-# ----------------------------------------------------------------------
-
 _session = None
 _session_lock = threading.Lock()
 
 
 def get_session():
-	"""One shared session: connections are reused, which makes lists much faster."""
 	global _session
 	with _session_lock:
 		if _session is None:
@@ -862,7 +950,6 @@ def close_session():
 
 
 def auth_headers(token=None, accept=None):
-	"""Headers for a request. token=None uses the saved token, '' sends none."""
 	headers = {
 		"User-Agent": USER_AGENT,
 		"Accept": accept or "application/vnd.github+json",
@@ -888,13 +975,10 @@ def _remember_rate_limit(headers):
 		pass
 
 
-# Seconds to wait for a connection, and then for the answer. A dead connection is given up on quickly, so the
-# person hears the reason soon, while a slow but working answer still has time to arrive.
 CONNECT_TIMEOUT = 8
 
 
 class ProgressBody:
-	"""A request body that reports how much of it has been sent, as a fraction from 0 to 1."""
 
 	def __init__(self, stream, on_sent):
 		self.stream = stream
@@ -903,9 +987,9 @@ class ProgressBody:
 		self.rewind()
 
 	def __len__(self):
-		return self.size  # gives the request a Content-Length, which GitHub needs
+		return self.size
 
-	def __iter__(self):  # makes requests stream this object instead of treating it as form fields
+	def __iter__(self):
 		return iter(lambda: self.read(8192), b"")
 
 	def rewind(self):
@@ -921,9 +1005,6 @@ class ProgressBody:
 
 
 def trace(message):
-	"""One line in the NVDA log for each thing the add-on does, when the detailed log is turned on.
-
-	Tokens, request contents and query strings are never written."""
 	try:
 		if get_pref("detailedLogOn"):
 			log.info("GitHub for NVDA: " + message)
@@ -931,14 +1012,36 @@ def trace(message):
 		log.debugWarning("GitHub for NVDA: could not write to the log", exc_info=True)
 
 
+_etags = {}
+
+
+def say_after_close(message):
+	wx.CallAfter(wx.CallLater, 700, say, message)
+
+
+def cached_get(url, params=None, **kwargs):
+	key = (url, str(params), str(kwargs.get("accept")), get_pref("developerAccess"))
+	old = _etags.get(key)
+	res = gh("GET", url, params=params, headers={"If-None-Match": old[0]} if old else None, **kwargs)
+	if res.code == 304 and old:
+		return Result(200, old[1], res.headers)
+	etag = (res.headers or {}).get("ETag")
+	if res.ok and etag:
+		_etags[key] = (etag, res.data)
+	return res
+
+
 def gh(method, url, *args, **kwargs):
-	"""One GitHub API request (see _gh), with a line in the log saying how it went."""
 	started = time.time()
 	res = _gh(method, url, *args, **kwargs)
-	trace("%s %s gave %s in %.1f s%s" % (
-		method, url.split("?")[0], res.code, time.time() - started,
-		"" if res.ok or res.code == 304 else ": " + str(res.message)[:300],
-	))
+	if res.code != 304:
+		story, problem = request_story(method, url.split("?")[0].replace(API_ROOT, ""), res.code)
+		diary(story + ("\n      Where: " + where_in_code() if problem else ""), problem)
+	if res.code != 304:
+		trace("%s %s gave %s in %.1f s%s" % (
+			method, url.split("?")[0], res.code, time.time() - started,
+			"" if res.ok else ": " + str(res.message)[:300],
+		))
 	return res
 
 
@@ -946,15 +1049,12 @@ def _gh(
 	method, url, params=None, body=None, accept=None, auth=True, timeout=30,
 	stream=False, binary=False, data=None, headers=None, retries=None, on_sent=None,
 ):
-	"""Send one request and return a Result. Never raises for network problems."""
 	method = method.upper()
 	if not url.startswith("http"):
 		url = API_ROOT + url
-	# The token is only ever sent to the GitHub API (and its upload host), never to another web address.
 	send_token = auth and url.startswith((API_ROOT + "/", UPLOADS_ROOT + "/"))
 	request_headers = auth_headers(None if send_token else "", accept)
 	if method in ("GET", "HEAD"):
-		# Ask for fresh data so a list shows a change made a moment ago.
 		request_headers["Cache-Control"] = "no-cache"
 		request_headers["Pragma"] = "no-cache"
 	if headers:
@@ -965,7 +1065,7 @@ def _gh(
 			request_headers["Content-Type"] = "application/json"
 		data = ProgressBody(data, on_sent)
 		if not data.size:
-			data = b""  # an empty file has nothing to report
+			data = b""
 	attempts = (2 if method in ("GET", "HEAD") else 0) if retries is None else retries
 	response = None
 	slow = 0
@@ -990,7 +1090,6 @@ def _gh(
 				continue
 			return Result(0, str(e), {})
 		except Exception as e:
-			# For example a token with a character that cannot be sent. This is not a network problem.
 			log.error("GitHub for NVDA: the request could not be sent", exc_info=True)
 			return Result(-9, f"{type(e).__name__}: {e}", {})
 		if response.status_code in _RETRY_STATUS and attempt < attempts:
@@ -998,7 +1097,7 @@ def _gh(
 			time.sleep(0.6 * (attempt + 1))
 			continue
 		break
-	if response is None:  # pragma: no cover - the loop always sets it or returns
+	if response is None:
 		return Result(0, "No response", {})
 	_remember_rate_limit(response.headers)
 	if stream and response.status_code < 400:
@@ -1013,12 +1112,6 @@ def _gh(
 
 
 def gh_paged(url, params=None, max_items=1000, per_page=100, unwrap=None):
-	"""GET every page of a list endpoint (follows Link headers).
-
-	unwrap: key holding the list inside a dict payload, for endpoints such as
-	/actions/runs that return {"total_count": n, "workflow_runs": [...]}.
-	The returned headers contain "X-Truncated": "1" when max_items cut the list.
-	"""
 	params = dict(params or {})
 	params.setdefault("per_page", per_page)
 	items = []
@@ -1042,7 +1135,6 @@ def gh_paged(url, params=None, max_items=1000, per_page=100, unwrap=None):
 		link = (res.headers or {}).get("Link", "")
 		next_url = parse_link_header(link).get("next")
 		if first and next_url:
-			# GitHub says how many pages there are, so ask for all the others at the same time.
 			total = last_page(res.headers)
 			size = int(params.get("per_page") or per_page)
 			wanted = min(total or 0, -(-max_items // size))
@@ -1070,13 +1162,6 @@ def gh_paged(url, params=None, max_items=1000, per_page=100, unwrap=None):
 
 
 class FilteredPager:
-	"""Page through a list endpoint while hiding some items.
-
-	GitHub's issues endpoint also returns pull requests. Filtering them out of
-	a fixed-size page can leave the page empty while more pages exist. This
-	class skips ahead to the next API page that has something to show, and
-	remembers where each page of the dialog starts.
-	"""
 
 	def __init__(self, url, keep, base_params=None):
 		self.url = url
@@ -1107,15 +1192,10 @@ class FilteredPager:
 		return Result(last.code, visible, last.headers)
 
 
-# ----------------------------------------------------------------------
-# Who am I
-# ----------------------------------------------------------------------
-
 _identity = {"login": "", "problem": ""}
 
 
 def current_login():
-	"""Login name of the token's owner (cached). Blocks, use from a worker."""
 	if _identity["login"]:
 		return _identity["login"]
 	res = gh("GET", "/user")
@@ -1128,7 +1208,6 @@ def current_login():
 
 
 def login_problem():
-	"""Why the last attempt to learn the token owner's name failed (empty when it did not)."""
 	return _identity.get("problem", "")
 
 
@@ -1136,10 +1215,6 @@ def forget_identity():
 	_identity["login"] = ""
 	_identity["problem"] = ""
 
-
-# ----------------------------------------------------------------------
-# tasks.py: Background work helpers.
-# ----------------------------------------------------------------------
 
 _executor = None
 _executor_lock = threading.Lock()
@@ -1154,7 +1229,6 @@ def _pool():
 
 
 def shutdown():
-	"""Stop accepting work. Called when the plugin terminates."""
 	global _executor
 	with _executor_lock:
 		pool, _executor = _executor, None
@@ -1163,7 +1237,6 @@ def shutdown():
 
 
 def say(message):
-	"""Speak and braille a message. Safe to call from any thread."""
 	trace("said: " + str(message)[:200])
 	try:
 		queueHandler.queueFunction(queueHandler.eventQueue, ui.message, message)
@@ -1172,8 +1245,6 @@ def say(message):
 
 
 def report_problem(error):
-	"""A bug inside the add-on: write it to the NVDA log and tell the person what happened, so that
-	an action never just does nothing. A window that was closed meanwhile is harmless and stays quiet."""
 	if isinstance(error, RuntimeError) and "deleted" in str(error).lower():
 		return
 	log.error("GitHub for NVDA: an action failed", exc_info=(type(error), error, error.__traceback__))
@@ -1181,12 +1252,13 @@ def report_problem(error):
 
 
 def safe(handler):
-	"""Wrap a button, menu or key handler so that an error in it is reported instead of being silent."""
 
 	def wrapper(*args, **kwargs):
 		try:
 			return handler(*args, **kwargs)
 		except Exception as e:
+			diary("An action stopped because of a fault in the add-on (%s: %s). Send this file to the developer.%s"
+				% (type(e).__name__, e, trace_lines(e)), True)
 			report_problem(e)
 
 	return wrapper
@@ -1200,10 +1272,6 @@ def _deliver(callback, *args):
 
 
 def run_parallel(jobs, limit=5):
-	"""Run several zero-argument functions at the same time and return their results in the same order.
-
-	Blocks, so call it from a worker. It uses its own threads, so it can never wait for a full worker pool.
-	A function that raises gives a Result with code -1 for its place."""
 	jobs = list(jobs)
 	results = [None] * len(jobs)
 	if not jobs:
@@ -1226,7 +1294,6 @@ def run_parallel(jobs, limit=5):
 
 
 def run_async(func, callback=None):
-	"""Run func() on a worker thread, then callback(result) on the GUI thread."""
 
 	def worker():
 		try:
@@ -1244,15 +1311,12 @@ def run_async(func, callback=None):
 
 
 def ask_yes_no(parent, message, title=None):
-	"""Ask a yes/no question from a worker thread. Blocks until answered."""
 	finished = threading.Event()
 	answer = [False]
 
 	def show():
 		try:
-			answer[0] = wx.MessageBox(
-				message, title or _("Confirm"), wx.YES_NO | wx.ICON_QUESTION, parent
-			) == wx.YES
+			answer[0] = confirm(parent, message, title, yes=_("Overwrite"))
 		except Exception:
 			log.debugWarning("GitHub for NVDA: question could not be shown", exc_info=True)
 		finally:
@@ -1260,13 +1324,12 @@ def ask_yes_no(parent, message, title=None):
 
 	wx.CallAfter(show)
 	while not finished.wait(0.5):
-		if _executor is None:  # the add-on is shutting down
+		if _executor is None:
 			return False
 	return answer[0]
 
 
 def open_url(url):
-	"""Open a web address in the default browser. Only http(s) is allowed."""
 	if url and str(url).lower().startswith(("https://", "http://")):
 		try:
 			opened = webbrowser.open(url)
@@ -1282,32 +1345,22 @@ def open_url(url):
 		say(_("There is no web address to open."))
 
 
-# ----------------------------------------------------------------------
-# dialogs.py: Reusable accessible windows.
-# ----------------------------------------------------------------------
-
 PAD = 5
 
-
-# ----------------------------------------------------------------------
-# Small helpers
-# ----------------------------------------------------------------------
 
 _open_modals = 0
 
 
 def open_window_count():
-	"""How many of the add-on's modal windows are showing right now."""
 	return _open_modals
 
 
 def show_modal(dialog):
-	"""Show a dialog modally and always destroy it afterwards."""
 	global _open_modals
 	_open_modals += 1
 	top_level = dialog.GetParent() is gui.mainFrame
 	if top_level:
-		gui.mainFrame.prePopup()  # lets NVDA keep focus handling right while the window is up
+		gui.mainFrame.prePopup()
 	try:
 		return dialog.ShowModal()
 	finally:
@@ -1328,7 +1381,6 @@ def copy_to_clipboard(text, message=None):
 
 
 def get_clipboard_text():
-	"""Text currently on the clipboard, or an empty string."""
 	try:
 		text = api.getClipData()
 		if isinstance(text, str):
@@ -1349,11 +1401,16 @@ def get_clipboard_text():
 	return text
 
 
-def confirm(parent, message, title=None, warning=False, default_no=False):
-	style = wx.YES_NO | (wx.ICON_WARNING if warning else wx.ICON_QUESTION)
+def confirm(parent, message, title=None, warning=False, default_no=False, yes=None, no=None):
+	style = wx.OK | wx.CANCEL | (wx.ICON_WARNING if warning else wx.ICON_QUESTION)
 	if default_no:
-		style |= wx.NO_DEFAULT
-	return wx.MessageBox(message, title or _("Confirm"), style, parent) == wx.YES
+		style |= wx.CANCEL_DEFAULT
+	dialog = wx.MessageDialog(parent, message, title or _("Confirm"), style)
+	dialog.SetOKCancelLabels(yes or title or _("Continue"), no or _("Cancel"))
+	try:
+		return dialog.ShowModal() == wx.ID_OK
+	finally:
+		dialog.Destroy()
 
 
 def inform(parent, message, title=None):
@@ -1361,7 +1418,6 @@ def inform(parent, message, title=None):
 
 
 def ask_choice(parent, title, message, options, selection=0):
-	"""Let the user pick one entry. Returns its index, or None if cancelled."""
 	dlg = wx.SingleChoiceDialog(parent, message, title, list(options))
 	try:
 		if 0 <= selection < len(options):
@@ -1374,7 +1430,6 @@ def ask_choice(parent, title, message, options, selection=0):
 
 
 def ask_multi_choice(parent, title, message, options, selected=()):
-	"""Let the user tick any number of entries. Returns a list of indexes or None."""
 	dlg = wx.MultiChoiceDialog(parent, message, title, list(options))
 	try:
 		dlg.SetSelections([i for i in selected if 0 <= i < len(options)])
@@ -1385,10 +1440,6 @@ def ask_multi_choice(parent, title, message, options, selected=()):
 	return None
 
 
-# ----------------------------------------------------------------------
-# Access keys
-# ----------------------------------------------------------------------
-
 def _walk(window):
 	for child in window.GetChildren():
 		yield child
@@ -1396,11 +1447,9 @@ def _walk(window):
 
 
 def apply_access_keys(window):
-	"""Make Alt+letter shortcuts unique across everything in a window."""
 	kinds = (wx.Button, wx.StaticText, wx.CheckBox, wx.RadioButton)
 	widgets = [w for w in _walk(window) if isinstance(w, kinds) and w.IsShown()]
 	labels = [w.GetLabel() for w in widgets]
-	# The Back button always keeps Alt+B: any other control that wants B gets another letter.
 	back = strip_mnemonic(_("&Back")).strip()
 	first = [
 		n for n, w in enumerate(widgets)
@@ -1412,25 +1461,23 @@ def apply_access_keys(window):
 
 
 def make_label(parent, text, wrap=0):
-	"""A StaticText that is safe to use with arbitrary text."""
 	label = wx.StaticText(parent, label=text)
 	if wrap and len(strip_mnemonic(text)) > 70:
 		label.Wrap(wrap)
 	return label
 
 
-# ----------------------------------------------------------------------
-# Base window
-# ----------------------------------------------------------------------
+TEXT_WIDTH = 900
+
 
 class AccessibleDialog(wx.Dialog):
-	"""Base class for every window in the add-on."""
 
 	def __init__(self, parent, title, size=wx.DefaultSize, resizable=True):
 		style = wx.DEFAULT_DIALOG_STYLE | (wx.RESIZE_BORDER if resizable else 0)
 		super().__init__(parent, title=title, size=size, style=style)
 		self._dead = False
 		self._close_approved = False
+		diary("Opened the window: %s" % title)
 		trace("window opened: %s (%s)" % (title, type(self).__name__))
 		self.Bind(wx.EVT_WINDOW_DESTROY, self._on_destroy)
 		self.Bind(wx.EVT_CLOSE, self._on_close_window)
@@ -1438,11 +1485,6 @@ class AccessibleDialog(wx.Dialog):
 		self.Bind(wx.EVT_CHAR_HOOK, self._on_list_char_hook)
 
 	def _on_list_char_hook(self, event):
-		"""Make Enter and Delete work in lists.
-
-		A dialog handles Enter itself before a list sees the key, so lists that set
-		`enter_action` (and `delete_action`) get them here, ahead of that handling.
-		"""
 		code = event.GetKeyCode()
 		focus = wx.Window.FindFocus()
 		if (
@@ -1460,7 +1502,6 @@ class AccessibleDialog(wx.Dialog):
 				return
 		event.Skip()
 
-	# --- life cycle --------------------------------------------------
 	def _on_destroy(self, event):
 		if event.GetEventObject() is self:
 			self._dead = True
@@ -1472,11 +1513,9 @@ class AccessibleDialog(wx.Dialog):
 		return not self._dead
 
 	def can_close(self):
-		"""Override to veto closing, for example to protect unsaved work."""
 		return True
 
 	def _may_close(self):
-		"""Ask can_close() once per close attempt, however many events wx sends."""
 		if self._close_approved:
 			return True
 		self._close_approved = bool(self.can_close())
@@ -1498,9 +1537,7 @@ class AccessibleDialog(wx.Dialog):
 	def _on_cancel_button(self, event):
 		self.request_close()
 
-	# --- helpers -----------------------------------------------------
 	def run(self, work, done=None):
-		"""Run work() off the GUI thread. done(result) runs only if this window still exists."""
 
 		def guarded(result):
 			if not self._dead:
@@ -1514,9 +1551,25 @@ class AccessibleDialog(wx.Dialog):
 		else:
 			self.SetSizer(sizer)
 		apply_access_keys(self)
+		self._widen_text_boxes(sizer)
 		self.Centre()
 		if focus is not None:
 			focus.SetFocus()
+
+	def _widen_text_boxes(self, sizer):
+		width = min(TEXT_WIDTH, wx.GetDisplaySize()[0] - 80)
+		boxes, waiting = [], list(self.GetChildren())
+		while waiting:
+			child = waiting.pop()
+			if isinstance(child, wx.TextCtrl):
+				boxes.append(child)
+		for box in boxes:
+			box.SetMinSize((width, box.GetMinSize().height))
+		if boxes:
+			needed = sizer.ComputeFittingWindowSize(self)
+			current = self.GetSize()
+			self.SetSize((max(current.width, needed.width), max(current.height, needed.height)))
+			self.Layout()
 
 	def close_button(self, label=None):
 		return wx.Button(self, wx.ID_CANCEL, label or _("&Back"))
@@ -1525,6 +1578,7 @@ class AccessibleDialog(wx.Dialog):
 		action = handler
 
 		def handler(event):
+			diary("Pressed the button: %s" % button.GetLabel().replace("&", ""))
 			trace("button pressed: %s in %s" % (button.GetLabel().replace("&", ""), type(self).__name__))
 			return action(event)
 
@@ -1534,11 +1588,6 @@ class AccessibleDialog(wx.Dialog):
 		return button
 
 	def popup_menu(self, entries, position=None):
-		"""Show a menu.
-
-		entries: list of (label, handler) or None for a separator. A handler that is
-		a list of entries makes a submenu.
-		"""
 		menu = self._build_menu(entries)
 		try:
 			if position is None:
@@ -1549,7 +1598,6 @@ class AccessibleDialog(wx.Dialog):
 			menu.Destroy()
 
 	def menu_position(self, event, widget):
-		"""Where to show a context menu: at the mouse, or next to the widget for the Applications key."""
 		position = event.GetPosition()
 		if position == wx.DefaultPosition:
 			position = widget.ClientToScreen(wx.Point(20, 20))
@@ -1572,12 +1620,7 @@ class AccessibleDialog(wx.Dialog):
 		return menu
 
 
-# ----------------------------------------------------------------------
-# Text viewer
-# ----------------------------------------------------------------------
-
 class TextViewDialog(AccessibleDialog):
-	"""Read-only text with action buttons. Focus starts in the text."""
 
 	def __init__(self, parent, title, text="", buttons=None, label=None, wrap=True, size=(740, 560)):
 		super().__init__(parent, title, size)
@@ -1603,19 +1646,7 @@ class TextViewDialog(AccessibleDialog):
 		self.text.SetInsertionPoint(0)
 
 
-# ----------------------------------------------------------------------
-# Forms
-# ----------------------------------------------------------------------
-
 class FormDialog(AccessibleDialog):
-	"""A simple labelled form.
-
-	fields:  (label, key, multiline=False, default="", required=False)
-	choices: (label, key, options, selected_index=0)   value is the index
-	checks:  (label, key, default)
-	radios:  (label, key, options, selected_index=0)   value is the index
-	Ctrl+Enter submits from anywhere, which helps in multi-line boxes.
-	"""
 
 	def __init__(self, parent, title, fields, checks=(), choices=(), ok_label=None, intro="", extra=None, radios=()):
 		super().__init__(parent, title, (580, -1))
@@ -1631,7 +1662,6 @@ class FormDialog(AccessibleDialog):
 			default = field[3] if len(field) > 3 else ""
 			required = field[4] if len(field) > 4 else False
 			sizer.Add(make_label(self, label, wrap=540), 0, wx.LEFT | wx.TOP, PAD)
-			# A wide box (not the tiny default width) keeps many words on each line when reading by line.
 			control = wx.TextCtrl(
 				self, value=default or "", style=(wx.TE_MULTILINE | wx.TE_BESTWRAP) if multiline else 0,
 				size=(540 if multiline else -1, 200 if multiline else -1),
@@ -1661,7 +1691,7 @@ class FormDialog(AccessibleDialog):
 			self._controls[key] = control
 		self.files = []
 		if extra is not None:
-			extra(self, sizer)  # extra controls, such as the Add Files button of a new release
+			extra(self, sizer)
 		row = wx.BoxSizer(wx.HORIZONTAL)
 		ok = wx.Button(self, wx.ID_OK, ok_label or _("&OK"))
 		ok.SetDefault()
@@ -1701,19 +1731,11 @@ class FormDialog(AccessibleDialog):
 		self.EndModal(wx.ID_OK)
 
 
-# Window handles of our own progress bars. The global plugin keeps NVDA's progress beeps off these,
-# so that they do not sound on top of ours.
 own_progress_bars = set()
 
 
 class ProgressVoice:
-	"""Beeps once for every percent and speaks every ten percent.
 
-	It runs on its own thread, so it does not depend on any window or timer. set() and finish() may be
-	called from any thread."""
-
-	# Seconds between two percent. NVDA stops a beep when the next one starts, so beeps that follow
-	# each other too closely are cut off before they can be heard.
 	STEP = 0.1
 
 	def __init__(self, on_percent=None, on_end=None):
@@ -1730,7 +1752,7 @@ class ProgressVoice:
 	def finish(self, succeeded=True):
 		if succeeded:
 			self.target = 100
-			self.closing.set()  # stops once every percent has been heard
+			self.closing.set()
 		else:
 			self.stopped.set()
 
@@ -1738,7 +1760,6 @@ class ProgressVoice:
 		self.thread.join(15)
 
 	def _run(self):
-		# Written to the NVDA log, so that a problem with the sounds can be traced.
 		log.info("GitHub for NVDA: progress sounds started, beep setting %s" % bool(get_pref("uploadProgressBeep")))
 		while not self.stopped.wait(self.STEP):
 			if self.shown >= self.target:
@@ -1748,7 +1769,7 @@ class ProgressVoice:
 			self.shown += 1
 			try:
 				if get_pref("uploadProgressBeep"):
-					tones.beep(220 + self.shown * 10, 50)  # climbs from low to high
+					tones.beep(220 + self.shown * 10, 50)
 				if self.shown % 10 == 0:
 					say(_("{percent} percent").format(percent=self.shown))
 				if self.on_percent:
@@ -1761,14 +1782,8 @@ class ProgressVoice:
 
 
 class ProgressDialog(AccessibleDialog):
-	"""A small window with a progress bar, for uploads that take a while.
 
-	The work runs on another thread and calls post(percent, text). The bar moves towards that value one
-	percent at a time: every percent has its own beep, and every ten percent is spoken. The window closes
-	itself when the work is finished. Cancel (or Escape) only asks the work to stop; it stops at the next
-	safe point."""
-
-	def __init__(self, parent, title, first_text):
+	def __init__(self, parent, title, first_text, cancel_label=None):
 		super().__init__(parent, title, resizable=False)
 		self.cancel_event = threading.Event()
 		self._finished = self._closed = False
@@ -1777,9 +1792,9 @@ class ProgressDialog(AccessibleDialog):
 		self.label = wx.StaticText(self, label=first_text)
 		sizer.Add(self.label, 0, wx.ALL, PAD)
 		self.gauge = wx.Gauge(self, range=100, size=(420, -1))
-		self.gauge.SetName(_("Upload progress"))
+		self.gauge.SetName(_("Progress"))
 		sizer.Add(self.gauge, 0, wx.EXPAND | wx.ALL, PAD)
-		self.cancel_button = wx.Button(self, wx.ID_CANCEL, _("&Cancel Upload"))
+		self.cancel_button = wx.Button(self, wx.ID_CANCEL, cancel_label or _("&Cancel Upload"))
 		sizer.Add(self.cancel_button, 0, wx.ALIGN_CENTER | wx.ALL, PAD)
 		self.layout(sizer, fit=True, focus=self.gauge)
 		self._handle = self.gauge.GetHandle()
@@ -1790,7 +1805,6 @@ class ProgressDialog(AccessibleDialog):
 		)
 
 	def post(self, percent, text):
-		"""Thread-safe: show this progress."""
 		if not self._finished:
 			self.voice.set(percent)
 		wx.CallAfter(self._update, text)
@@ -1800,7 +1814,7 @@ class ProgressDialog(AccessibleDialog):
 			return
 		if text and text != self._last_text:
 			self._last_text = text
-			self.label.SetLabel(escape_label(text))  # a file name with "&" must not turn into an access key
+			self.label.SetLabel(escape_label(text))
 			self.Layout()
 
 	def _set_gauge(self, percent):
@@ -1822,7 +1836,7 @@ class ProgressDialog(AccessibleDialog):
 			self.label.SetLabel(_("Cancelling. Please wait..."))
 			self.Layout()
 			say(_("Cancelling. Please wait..."))
-		return False  # the window closes by itself when the work has stopped
+		return False
 
 	def finish(self, succeeded=True):
 		if self._dead:
@@ -1834,12 +1848,8 @@ class ProgressDialog(AccessibleDialog):
 			self._close()
 
 
-def run_with_progress(parent, title, first_text, work, done):
-	"""Run work(post, cancel_event) on another thread inside a progress window.
-
-	post(percent, text) shows progress; cancel_event is set when the user cancels. done(result) is called
-	after the window has closed, so what it says is not cut off by the focus moving back."""
-	dialog = ProgressDialog(parent, title, first_text)
+def run_with_progress(parent, title, first_text, work, done, cancel_label=None):
+	dialog = ProgressDialog(parent, title, first_text, cancel_label)
 	box = {}
 
 	def finished(res):
@@ -1856,7 +1866,6 @@ def run_with_progress(parent, title, first_text, work, done):
 
 
 def ask_form(parent, title, fields, **kwargs):
-	"""Show a FormDialog and return its values dict, or None if cancelled."""
 	dlg = FormDialog(parent, title, fields, **kwargs)
 	try:
 		if dlg.ShowModal() == wx.ID_OK:
@@ -1867,44 +1876,25 @@ def ask_form(parent, title, fields, **kwargs):
 
 
 def prompt_text(parent, title, label, value="", multiline=False):
-	"""Ask for one text value. Returns None if cancelled."""
 	values = ask_form(parent, title, [(label, "value", multiline, value)])
 	return None if values is None else values["value"]
 
 
 def ask_commit_message(parent, default):
-	"""The commit message for a file change.
-
-	By default no window opens and the suggested message is used, so saving, uploading, renaming and
-	deleting need no typing. The window only appears when "Ask me for a commit message" is ticked in
-	the add-on settings. Returns None if that window is cancelled."""
 	if not get_pref("askCommitMessage"):
 		return default
 	return prompt_text(parent, _("Commit Message"), _("&Commit message:"), default)
 
 
 def confirm_typed(parent, title, message, word=None):
-	"""Guard for dangerous actions: a clear Yes/No question that starts on No.
-
-	The old version asked the user to type the name ("Type ... to confirm: edit blank"), which was
-	confusing with a screen reader. `word` is kept only so existing callers keep working.
-	"""
 	text = message.rstrip() + " " + _("Do you want to continue?")
 	return confirm(parent, text, title, warning=True, default_no=True)
 
-
-# ----------------------------------------------------------------------
-# Paged lists
-# ----------------------------------------------------------------------
 
 ALL_ITEMS_LIMIT = 2000
 
 
 def fetch_every_page(fetch, selections, limit=ALL_ITEMS_LIMIT):
-	"""Call fetch(page, selections) for page 1, 2, 3 ... and join the results into one list.
-
-	Stops after `limit` items. The returned headers contain "X-Truncated": "1" when the list was cut short,
-	either by the limit or because a later page could not be loaded."""
 	items, page, truncated, problem = [], 1, False, ""
 	_bulk.on = True
 	try:
@@ -1924,8 +1914,6 @@ def fetch_every_page(fetch, selections, limit=ALL_ITEMS_LIMIT):
 				truncated = True
 				break
 			if page == 1 and not getattr(fetch, "sequential", False):
-				# GitHub says how many pages there are: ask for all the others at the same time, which is much
-				# faster than one after the other (a long followers or stars list used to take many round trips).
 				total = last_page(res.headers)
 				wanted = min(total or 0, 200, -(-limit // max(1, len(data))))
 				if wanted > 2:
@@ -1933,11 +1921,10 @@ def fetch_every_page(fetch, selections, limit=ALL_ITEMS_LIMIT):
 					rest = run_parallel([(lambda n=n: fetch(n, selections)) for n in numbers], limit=3)
 					for number, result in zip(numbers, rest):
 						if not isinstance(result, Result) or not result.ok:
-							# GitHub may refuse a burst of requests: ask again for this page, alone.
 							time.sleep(1.0)
 							result = fetch(number, selections)
 						if not isinstance(result, Result) or not result.ok:
-							truncated = True  # still failing: show what arrived and say why it is incomplete
+							truncated = True
 							problem = result.message if isinstance(result, Result) else ""
 							break
 						items.extend(result.data if isinstance(result.data, list) else [])
@@ -1954,32 +1941,19 @@ def fetch_every_page(fetch, selections, limit=ALL_ITEMS_LIMIT):
 
 
 class PagedListDialog(AccessibleDialog):
-	"""One list holding every item (all pages are loaded together), with a filter box and actions.
-
-	fetch(page, selections) -> Result    runs on a worker thread; data is a list. It is called for page 1, 2, 3 ...
-	                                     until there is no next page, and the pages are joined into one list.
-	label(item) -> str                   one line per item, what NVDA reads
-	actions: list of (button label, fn(dialog, item), needs_item=True).
-	         Enter or double click runs the first one. The Applications key
-	         opens a menu with all of them. F5 refreshes, Ctrl+F filters.
-	         The label may be a function label(item) -> str, for a toggle button such as
-	         Follow / Unfollow: it is called again whenever the selection changes or
-	         refresh_actions() is called.
-	on_select: optional fn(dialog, item) called when the selected item changes.
-	choices: [(label, [options])] drop-downs; changing one reloads the list.
-	"""
 
 	def __init__(self, parent, title, fetch, label, actions, empty=None, choices=None, info="",
 				size=(780, 600), on_select=None, refresh=True, filter_box=True, menu_extra=None):
 		super().__init__(parent, title, size)
 		self.fetch, self.label_fn, self.actions = fetch, label, actions
 		self.on_select = on_select
-		self.refresh_button = refresh  # False: no Refresh button and no F5 (for lists that never change)
-		self.menu_extra = list(menu_extra or [])  # (label, fn(dialog)) entries added to the Applications key menu only
+		self.refresh_button = refresh
+		self.menu_extra = list(menu_extra or [])
 		self._action_buttons = {}
 		self._selected_key = None
 		self.empty = empty or _("No items found.")
 		self.items, self.shown = [], []
+		self._loaded = False
 		self._labels, self._shown_labels = [], []
 		self._request = 0
 		self._keep = None
@@ -2007,7 +1981,6 @@ class PagedListDialog(AccessibleDialog):
 		if filter_box:
 			sizer.Add(filter_row, 0, wx.EXPAND)
 		else:
-			# Kept (empty and hidden) so the rest of the code works; it is not on screen and not in the Tab order.
 			filter_label.Hide()
 			self.filter.Hide()
 		sizer.Add(wx.StaticText(self, label=_("&Items:")), 0, wx.LEFT, PAD)
@@ -2022,7 +1995,7 @@ class PagedListDialog(AccessibleDialog):
 		row = wx.WrapSizer(wx.HORIZONTAL)
 		for action in actions:
 			if strip_mnemonic(self._action_text(action)).strip() == _("Open"):
-				continue  # opening is Enter, double click or the Applications key
+				continue
 			button = self.add_button(row, self._action_text(action), lambda e, a=action: self.run_action(a))
 			if callable(action[0]):
 				self._action_buttons[id(action)] = (action, button)
@@ -2033,7 +2006,6 @@ class PagedListDialog(AccessibleDialog):
 		self.layout(sizer)
 		self.load()
 
-	# --- helpers -----------------------------------------------------
 	def selections(self):
 		return [c.GetSelection() for c in self._choice_controls]
 
@@ -2053,11 +2025,9 @@ class PagedListDialog(AccessibleDialog):
 			event.Skip()
 
 	def _action_text(self, action, item=None):
-		"""The label of an action: a plain string, or a function of the selected item."""
 		return action[0](item) if callable(action[0]) else action[0]
 
 	def refresh_actions(self):
-		"""Update the labels of toggle buttons (Follow / Unfollow, Star / Unstar) for the selected item."""
 		item = self.selected()
 		changed = False
 		for action, button in self._action_buttons.values():
@@ -2102,7 +2072,6 @@ class PagedListDialog(AccessibleDialog):
 			return
 		action[1](self, item)
 
-	# --- filtering ---------------------------------------------------
 	def _on_filter_text(self, event):
 		self.apply_filter()
 		if self._filter_timer is not None:
@@ -2113,6 +2082,9 @@ class PagedListDialog(AccessibleDialog):
 		if not self._dead:
 			ui.message(_("{count} matching items").format(count=len(self.shown)))
 
+	def _empty_text(self):
+		return self.empty(self) if callable(self.empty) else self.empty
+
 	def apply_filter(self):
 		words = self.filter.GetValue().lower().split()
 		pairs = [
@@ -2121,7 +2093,12 @@ class PagedListDialog(AccessibleDialog):
 		]
 		self.shown = [p[0] for p in pairs]
 		self._shown_labels = [p[1] for p in pairs]
-		self.listbox.Set(self._shown_labels)
+		rows = self._shown_labels
+		if not rows and self._loaded:
+			rows = [self._empty_text() if not self.items else _("No matching items.")]
+		self.listbox.Set(rows)
+		if rows and not self.shown:
+			self.listbox.SetSelection(0)
 		index = 0
 		if self._keep in self._shown_labels:
 			index = self._shown_labels.index(self._keep)
@@ -2131,9 +2108,7 @@ class PagedListDialog(AccessibleDialog):
 			self.listbox.SetSelection(index)
 		self._after_selection()
 
-	# --- loading -----------------------------------------------------
 	def load(self, page=None, keep_focus=False):
-		"""(Re)load the whole list: every page is fetched and joined. `page` is ignored; it is kept so older calls still work."""
 		self._request += 1
 		request = self._request
 		item = self.selected()
@@ -2143,9 +2118,8 @@ class PagedListDialog(AccessibleDialog):
 
 		def done(res):
 			if request != self._request:
-				return  # a newer request has replaced this one
+				return
 			if not isinstance(res, Result) or not res.ok:
-				# Say what went wrong in a message box (NVDA reads it) so a list that could not load is never silently empty.
 				problem = res.message if isinstance(res, Result) else _("Could not load the list.")
 				ui.message(problem)
 				inform(self, problem, self.GetTitle())
@@ -2158,6 +2132,7 @@ class PagedListDialog(AccessibleDialog):
 			self.items = self._without_forgotten(self.items)
 			self._labels = [self.label_fn(i) for i in self.items]
 			self.filter.ChangeValue("")
+			self._loaded = True
 			self.apply_filter()
 			if self.items:
 				text = _("{count} items").format(count=len(self.items))
@@ -2169,12 +2144,11 @@ class PagedListDialog(AccessibleDialog):
 				if not keep_focus:
 					self.listbox.SetFocus()
 			else:
-				ui.message(self.empty)
+				ui.message(self._empty_text())
 
 		self.run(lambda: fetch_every_page(self.fetch, selections), done)
 
 	def forget(self, item):
-		"""Hide an item that was just deleted or marked done. GitHub can keep listing it for a few seconds."""
 		key = item.get("id") if isinstance(item, dict) else None
 		if key is not None:
 			self.__dict__.setdefault("_forgotten", {})[key] = time.time()
@@ -2195,7 +2169,6 @@ class PagedListDialog(AccessibleDialog):
 
 
 def local_fetch(items, per_page=None):
-	"""Build a fetch() for PagedListDialog over an in-memory list."""
 
 	def fetch(page, selections):
 		size = per_page or items_per_page()
@@ -2207,7 +2180,6 @@ def local_fetch(items, per_page=None):
 
 
 def current_version():
-	"""The installed version, read from manifest.ini (the only place the version number is written)."""
 	try:
 		return str(addonHandler.getCodeAddon().version)
 	except Exception:
@@ -2217,33 +2189,46 @@ def current_version():
 
 def whats_new_text():
 	return _(
-		"""What's New in Version 20261226
+		"""What's New in Version 20270102
 
-New features
+Belated Happy New Year 2027! Thank you for being with githubForNVDA. I wish you a year full of good health and success.
 
-- Activity notifications: you can now be informed of new stars, release downloads, issues, comments, pull requests, forks and followers. You may choose which of these you receive in the add-on settings.
+Signing in
+- You can sign in with GitHub, or with a personal access token (recommended).
+- If you are not signed in, opening the add-on shows the sign in window.
+- The sign in window shows how long the code is valid.
+- The settings have an Allow access to organizations button.
 
-- Developer notifications: announcements from the developer are now delivered to you, and may include link buttons and text styling.
+Notifications
+- Every new notification begins with New Notification From githubForNVDA.
+- Developer notifications and replies are announced when they arrive, and open with the main menu.
+- You can choose to hear developer notifications when NVDA starts, or only when you open the add-on.
+- There are more kinds of activity notifications, and each download is reported once.
+- Sounds are named GitHub Bright, GitHub Classic and GitHub Victory.
+- You can add your own sound from an MP3, WAV, M4A, AAC, WMA or FLAC file.
+- Press Space on the sound list to hear the chosen sound.
 
-- Feedback: you may send feedback to the developer from the main menu. The text is encrypted, and the developer can reply to you privately.
+Repositories and releases
+- Download Counts is now called Repository Monitor, with new sort orders and release descriptions.
+- A release shows its details in read only fields, and Tab and Shift+Tab move through them in order.
+- You can press Delete to delete a release in a repository you can write to.
+- Bookmarked Repositories is now next to My Repositories in the main menu.
 
-- Merge conflicts: conflicts in a pull request can now be resolved within the add-on.
+Updates
+- The update window offers Update or Remind me later.
+- A download window shows the progress with beeps, and can be cancelled.
+- The installing window can be cancelled before the installation starts.
 
-- Commit history: a recent commit can be deleted, and the history of a branch can be cleared. Write access is required.
+Language, windows and logs
+- You can choose Tamil as the language. It covers the main menu, buttons and labels.
+- Confirmation windows have buttons named after what they do.
+- Text boxes are wider.
+- The add-on's files are kept in the githubForNVDA folder in your NVDA settings folder.
+- Readable log files, with the file and line number of problems, are in its logs folder.
+- You can give the log folder an input gesture.
 
-- Detailed log: a log of the add-on's activity is now recorded in the NVDA log to assist in reporting problems. You may turn it off in the add-on settings.
-
-Improvements
-
-- Watched Repositories now allows you to open a repository, its issues and its pull requests.
-
-- Uploads and downloads now provide a beep for every percent and a spoken report every ten percent.
-
-- All notifications now use your chosen notification sound.
-
-- Download Counts offers additional sort orders and a clearer details page.
-
-- The repository menu items are now named Rename Repository and Delete Repository.
+Fixed
+- The settings page no longer stops part way with options missing.
 
 Thank you for using githubForNVDA.
 Questions and bug reports:
@@ -2252,7 +2237,6 @@ Mahadeesh18@gmail.com or https://github.com/Mahadeesh18"""
 
 
 class WhatsNewDialog(AccessibleDialog):
-	"""Read-only text. Tab goes to the "Don't show again" check box, Copy What's New, then OK."""
 
 	def __init__(self, parent):
 		super().__init__(parent, _("What's New in GitHub for NVDA"), (760, 600))
@@ -2262,7 +2246,7 @@ class WhatsNewDialog(AccessibleDialog):
 			self, value=whats_new_text(), style=wx.TE_MULTILINE | wx.TE_READONLY | wx.TE_BESTWRAP,
 		)
 		sizer.Add(self.text, 1, wx.EXPAND | wx.ALL, 5)
-		self.dont_show = None  # the check box value, once OK is pressed
+		self.dont_show = None
 		self.never = wx.CheckBox(self, label=_("&Don't show again"))
 		self.never.SetValue(not should_show())
 		sizer.Add(self.never, 0, wx.ALL, 5)
@@ -2285,7 +2269,6 @@ class WhatsNewDialog(AccessibleDialog):
 
 
 def show_whats_new(parent=None):
-	"""Show the window. With "Don't show again" checked, it stays hidden until the next update."""
 	dialog = WhatsNewDialog(parent or gui.mainFrame)
 	show_modal(dialog)
 	if dialog.dont_show is not None:

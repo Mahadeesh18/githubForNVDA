@@ -1,25 +1,21 @@
-# GitHub for NVDA
-# Copyright (C) 2025-2026 Mahadeesh and contributors
-# This file is covered by the GNU General Public License, version 2.
-# See the file LICENSE for more details.
-
-"""Repository helpers: API calls for files and commits, downloads, bookmarks, commit history and releases."""
-
 import addonHandler
 import base64
+import difflib
+import html
+import io
 import json
 import mimetypes
 import os
 import re
 import time
-import ui
 import tones
+import ui
 import wx
 import zipfile
+
 from collections import namedtuple
 from logHandler import log
 from urllib.parse import quote
-
 from .core import (
 	AccessibleDialog,
 	apply_access_keys,
@@ -62,21 +58,25 @@ from .core import (
 	TextViewDialog,
 	truncate,
 	unique_path,
+	ask_multi_choice,
+	current_login,
+	FilteredPager,
+	format_datetime,
+	login_problem,
+	make_label,
+	tail,
 )
+
 
 addonHandler.initTranslation()
 
+from .core import _, _retranslators
 
-# ----------------------------------------------------------------------
-# repoapi.py: Repository helpers shared by the file viewer, repository browser and uploads.
-# ----------------------------------------------------------------------
 
-# What the file viewer needs to know about where a file lives.
 FileContext = namedtuple("FileContext", "full ref can_write")
 
 
 def q(text, safe=""):
-	"""Percent-encode part of a URL."""
 	return quote(str(text), safe=safe)
 
 
@@ -85,7 +85,6 @@ def content_url(full, path):
 
 
 def access_level(repo):
-	"""Your role on a repository: admin, maintain, write, triage or read (the roles GitHub reports in 'permissions')."""
 	perms = repo.get("permissions") or {}
 	if perms.get("admin"):
 		return "admin"
@@ -99,10 +98,6 @@ def access_level(repo):
 
 
 def permissions(repo):
-	"""Return (can_write, can_admin) for a repository payload.
-
-	can_write: you may change files and branches (write, maintain or admin role) and the repository is not archived.
-	can_admin: you have the admin role."""
 	level = access_level(repo)
 	can_admin = level == "admin"
 	can_write = level in ("admin", "maintain", "write") and not repo.get("archived")
@@ -110,7 +105,6 @@ def permissions(repo):
 
 
 def commit_file(full, path, ref, message, data_bytes, sha=None, retries=2):
-	"""Create or update a file. Retries when GitHub reports a concurrent commit."""
 	body = {"message": message, "content": base64.b64encode(data_bytes).decode("ascii")}
 	if ref:
 		body["branch"] = ref
@@ -134,7 +128,6 @@ def delete_file(full, path, ref, message, sha):
 
 
 def find_sha(full, path, ref):
-	"""Return (exists, sha, is_folder) for a path on a branch."""
 	res = gh("GET", content_url(full, path), params={"ref": ref} if ref else None)
 	if res.ok and isinstance(res.data, dict) and res.data.get("type") == "file":
 		return True, res.data.get("sha"), False
@@ -148,16 +141,10 @@ def list_branches(full):
 
 
 def fetch_tree(full, ref):
-	"""Every file path in a branch, using one API call."""
 	return gh("GET", f"/repos/{full}/git/trees/{q(ref, '/')}", params={"recursive": "1"}, timeout=60)
 
 
 def resolve_ref_path(full, segments):
-	"""Work out which part of 'main/src/app.py' is the branch and which the path.
-
-	Branch names can contain slashes, so try the shortest branch first.
-	Returns (branch, path, contents payload) or None.
-	"""
 	segments = [s for s in segments if s]
 	for cut in range(1, min(len(segments), 4) + 1):
 		branch = "/".join(segments[:cut])
@@ -168,12 +155,7 @@ def resolve_ref_path(full, segments):
 	return None
 
 
-# ----------------------------------------------------------------------
-# Git data helpers: change many files in ONE commit
-# ----------------------------------------------------------------------
-
 def create_blob(full, data_bytes, on_sent=None):
-	"""Store file content in the repository and return a Result whose data is the blob sha."""
 	if data_bytes:
 		body = {"content": base64.b64encode(data_bytes).decode("ascii"), "encoding": "base64"}
 	else:
@@ -185,10 +167,6 @@ def create_blob(full, data_bytes, on_sent=None):
 
 
 def tree_items(full, ref, path):
-	"""Every file under a folder (or the one file) at `path`, taken from the branch's tree.
-
-	Returns a Result whose data is a list of tree entries (path, mode, type, sha, size).
-	"""
 	res = fetch_tree(full, ref)
 	if not res.ok or not isinstance(res.data, dict):
 		return res
@@ -203,10 +181,6 @@ def tree_items(full, ref, path):
 
 
 def commit_tree(full, ref, message, entries, retries=2):
-	"""Commit several file changes at once.
-
-	entries: list of dicts {"path", "mode", "type", "sha"}; sha None removes the path.
-	"""
 	result = Result(0, "", {})
 	for attempt in range(retries + 1):
 		branch = gh("GET", f"/repos/{full}/branches/{q(ref, '/')}")
@@ -231,15 +205,7 @@ def commit_tree(full, ref, message, entries, retries=2):
 	return result
 
 
-# ----------------------------------------------------------------------
-# downloads.py: Download files from GitHub into the Downloads folder with spoken progress.
-# ----------------------------------------------------------------------
-
 def download_file(url, name, accept=None, params=None, done=None):
-	"""Stream a GitHub URL to disk. done(result) is called on the GUI thread.
-
-	The result's data is the saved path when the download worked.
-	"""
 
 	def work():
 		res = gh("GET", url, params=params, accept=accept, stream=True, timeout=60)
@@ -262,7 +228,6 @@ def download_file(url, name, accept=None, params=None, done=None):
 					if total:
 						voice.set(received * 100 // total)
 					elif time.time() - last_note >= 1:
-						# GitHub does not say how big a ZIP will be: a beep and the size so far instead.
 						last_note = time.time()
 						if get_pref("uploadProgressBeep"):
 							tones.beep(600, 30)
@@ -273,7 +238,7 @@ def download_file(url, name, accept=None, params=None, done=None):
 		finally:
 			response.close()
 			voice.finish(ok and bool(total))
-			voice.wait()  # the last percent is heard before "Download complete"
+			voice.wait()
 		return Result(200, destination, {})
 
 	def finished(res):
@@ -287,10 +252,6 @@ def download_file(url, name, accept=None, params=None, done=None):
 	say(_("Downloading {name}").format(name=name))
 	run_async(work, finished)
 
-
-# ----------------------------------------------------------------------
-# bookmarks.py: Bookmarked repositories, stored in the add-on's folder.
-# ----------------------------------------------------------------------
 
 def _bookmarks_path():
 	return os.path.join(config_dir(), "bookmarks.json")
@@ -326,7 +287,6 @@ def is_bookmarked(full_name):
 
 
 def toggle_bookmark(full_name):
-	"""Add or remove a bookmark. Returns True if it is now bookmarked."""
 	items = get_bookmarks()
 	lowered = [b.lower() for b in items]
 	if full_name.lower() in lowered:
@@ -339,7 +299,6 @@ def toggle_bookmark(full_name):
 
 
 def rename_bookmark(old_name, new_name):
-	"""Keep a bookmark pointing at a repository that was renamed."""
 	items = get_bookmarks()
 	changed = False
 	for index, name in enumerate(items):
@@ -356,7 +315,7 @@ def remove_bookmark(full_name):
 
 
 def show_bookmarks(parent):
-	from .repos import open_repo
+	pass
 
 	def fetch(page, selections):
 		return local_fetch(sorted(get_bookmarks(), key=str.lower))(page, selections)
@@ -376,10 +335,6 @@ def show_bookmarks(parent):
 		empty=_("You have no bookmarks. Press the Applications key on a repository in My Repositories or in search results, and choose Add Bookmark."),
 	))
 
-
-# ----------------------------------------------------------------------
-# commits.py: Commit history for a repository, branch, folder or single file.
-# ----------------------------------------------------------------------
 
 MAX_DIFF_CHARS = 200000
 
@@ -421,7 +376,6 @@ def commit_summary(c):
 
 
 def show_commit(parent, full, sha):
-	"""Load one commit and show its details."""
 	ui.message(_("Loading commit..."))
 
 	def done(res):
@@ -476,18 +430,14 @@ def show_commits(parent, full, ref="", path=""):
 		(_("&Delete From History"), lambda d, c: delete_commit(d, full, ref, c)),
 		(_("C&lear All History"), lambda d, c: clear_history(d, full, ref), False),
 	]
-	from .history import clear_history, delete_commit
+	pass
 	branch = ref or _("default branch")
 	if path:
 		title = _("Commits for {path} on {branch}").format(path=path, branch=branch)
 	else:
 		title = _("Commits on {branch}").format(branch=branch)
-	show_modal(PagedListDialog(parent, title, fetch, commit_label, actions, empty=_("No commits found.")))
+	show_modal(PagedListDialog(parent, title, fetch, commit_label, actions, empty=_("No commits.")))
 
-
-# ----------------------------------------------------------------------
-# releases.py: Releases: read notes, download files, create and delete releases.
-# ----------------------------------------------------------------------
 
 def release_label(r):
 	name = r.get("name") or r.get("tag_name")
@@ -539,11 +489,10 @@ def download_asset(parent, full, release):
 		)
 
 
-MAX_RELEASE_FILE_BYTES = 2 * 1024 ** 3  # GitHub accepts release files up to 2 GiB
+MAX_RELEASE_FILE_BYTES = 2 * 1024 ** 3
 
 
 def copy_download_link(parent, release):
-	"""Copy the https://.../releases/download/tag/name.nvda-addon link of a release file."""
 	assets = [a for a in release.get("assets") or [] if a.get("browser_download_url")]
 	if not assets:
 		ui.message(_("This release has no files with a download link."))
@@ -559,12 +508,6 @@ def copy_download_link(parent, release):
 def make_add_files_controls(
 	list_label, chooser_title, too_big_text, max_bytes, wrap_label=0, relayout=True,
 ):
-	"""Build the "Add Files" part of a window (New Release, New Issue), like "Attach binaries" on the GitHub website.
-
-	Only the Add Files button is shown while no file is chosen. The list of chosen files and the
-	Remove Selected File button appear after the first file is added and go away when it is empty.
-	The chosen paths are kept in dialog.files. too_big_text needs a {name} place. relayout=False is for a
-	window that already has its own fixed size and its own access keys (the issue form)."""
 
 	def build(dialog, sizer):
 		label = wx.StaticText(dialog, label=list_label)
@@ -588,7 +531,7 @@ def make_add_files_controls(
 			row.Layout()
 			sizer.Layout()
 			if relayout:
-				apply_access_keys(dialog)  # the shown buttons must not share an Alt+letter with other controls
+				apply_access_keys(dialog)
 				dialog.Fit()
 			dialog.Layout()
 
@@ -636,7 +579,7 @@ def make_add_files_controls(
 			if dialog.files:
 				listbox.SetFocus()
 			else:
-				add_button.SetFocus()  # nothing left to remove: go back to the only button that is left
+				add_button.SetFocus()
 			ui.message(_("{name} removed.").format(name=name))
 
 		add_button.Bind(wx.EVT_BUTTON, add)
@@ -655,7 +598,6 @@ _add_files_controls = make_add_files_controls(
 
 
 def upload_release_files(full, release, files, progress=None, cancel=None):
-	"""Blocking. Upload files to a release. Returns (uploaded names, failed descriptions)."""
 	base = re.sub(r"\{.*$", "", release.get("upload_url") or "")
 	if not base:
 		base = f"https://uploads.github.com/repos/{full}/releases/{release['id']}/assets"
@@ -741,7 +683,6 @@ def create_release(parent, full, branch, on_done=None):
 		run_async(work, done)
 		return
 
-	# With files to attach: show a progress window. The release itself is created first (a few percent).
 	sizes = []
 	for path in files:
 		try:
@@ -765,20 +706,65 @@ def create_release(parent, full, branch, on_done=None):
 	run_with_progress(parent, _("Creating Release"), _("Creating release..."), with_progress, done)
 
 
+class ReleaseViewDialog(AccessibleDialog):
+	def __init__(self, parent, full, release):
+		super().__init__(parent, release.get("name") or release.get("tag_name"), (700, 560))
+		sizer = wx.BoxSizer(wx.VERTICAL)
+
+		self.order = []
+
+		def field(label, value, lines=False):
+			sizer.Add(wx.StaticText(self, label=label), 0, wx.LEFT | wx.TOP, 6)
+			style = wx.TE_READONLY | (wx.TE_MULTILINE if lines else 0)
+			box = wx.TextCtrl(self, value=str(value), style=style)
+			box.SetName(label)
+			sizer.Add(box, 1 if lines else 0, wx.EXPAND | wx.LEFT | wx.RIGHT, 6)
+			self.order.append(box)
+			return box
+
+		if release.get("draft"):
+			kind = _("Draft")
+		elif release.get("prerelease"):
+			kind = _("Pre-release")
+		else:
+			kind = _("Published release")
+		first = field(_("Release title:"), release.get("name") or release.get("tag_name") or "")
+		field(_("Release tag:"), release.get("tag_name") or "")
+		field(_("Release type:"), kind)
+		field(_("Published by:"), (release.get("author") or {}).get("login", ""))
+		field(_("Published:"), format_datetime(release.get("published_at")) if release.get("published_at") else "")
+		field(_("Target branch:"), release.get("target_commitish") or "")
+		field(_("Release notes:"), release.get("body") or "", True)
+		files = "\n".join(
+			_("{name}, {size}, downloaded {count} times").format(
+				name=a["name"], size=format_size(a.get("size")), count=a.get("download_count", 0))
+			for a in release.get("assets") or [])
+		field(_("Attached files:"), files or _("No downloadable files attached."), True)
+		row = wx.BoxSizer(wx.HORIZONTAL)
+		self.add_button(row, _("&Download File"), lambda e: download_asset(self, full, release))
+		self.add_button(row, _("Copy Download &Link"), lambda e: copy_download_link(self, release))
+		self.add_button(row, _("Open in &Browser"), lambda e: open_url(release.get("html_url")))
+		row.Add(self.close_button(), 0, wx.ALL, 3)
+		sizer.Add(row, 0, wx.ALL, 6)
+		self.order += [item.GetWindow() for item in row.GetChildren()]
+		self.Bind(wx.EVT_CHAR_HOOK, self._on_tab)
+		self.layout(sizer, focus=first)
+
+	def _on_tab(self, event):
+		focus = wx.Window.FindFocus()
+		if event.GetKeyCode() != wx.WXK_TAB or event.ControlDown() or event.AltDown() or focus not in self.order:
+			event.Skip()
+			return
+		step = -1 if event.ShiftDown() else 1
+		self.order[(self.order.index(focus) + step) % len(self.order)].SetFocus()
+
+
 def show_releases(parent, full, can_write=False, branch=""):
 	def fetch(page, selections):
 		return gh("GET", f"/repos/{full}/releases", params={"per_page": items_per_page(), "page": page})
 
 	def view(dlg, r):
-		show_modal(TextViewDialog(
-			dlg, r.get("name") or r.get("tag_name"), release_text(r),
-			buttons=[
-				(_("&Download File"), lambda d: download_asset(d, full, r)),
-				(_("Copy Download &Link"), lambda d: copy_download_link(d, r)),
-				(_("Open in &Browser"), lambda d: open_url(r.get("html_url"))),
-			],
-			label=_("Release &details:"),
-		))
+		show_modal(ReleaseViewDialog(dlg, full, r))
 
 	def new(dlg, _item):
 		create_release(dlg, full, branch, dlg.reload)
@@ -799,7 +785,6 @@ def show_releases(parent, full, can_write=False, branch=""):
 				ui.message(_("Could not delete the release.") + " " + res.message)
 				return
 			release, tag = res.data
-			# 404 or 422: there is no such tag (a draft release has none), so nothing is left behind.
 			if tag.ok or tag.code in (404, 422):
 				ui.message(_("Release and tag deleted."))
 			else:
@@ -811,7 +796,6 @@ def show_releases(parent, full, can_write=False, branch=""):
 			release = gh("DELETE", f"/repos/{full}/releases/{r['id']}")
 			if not release.ok:
 				return release
-			# A draft's tag name may belong to another tag that existed before, so leave it alone.
 			if r.get("draft"):
 				tag = Result(404, None, {})
 			else:
@@ -828,15 +812,19 @@ def show_releases(parent, full, can_write=False, branch=""):
 	]
 	if can_write:
 		actions += [(_("&New Release"), new, False), (_("De&lete Release"), delete)]
-	show_modal(PagedListDialog(
+	releases = PagedListDialog(
 		parent, _("Releases: {repo}").format(repo=full), fetch, release_label, actions,
-		empty=_("This repository has no releases."),
-	))
+		empty=_("No releases."),
+	)
+	if can_write:
+		def delete_selected():
+			chosen = releases.selected()
+			if chosen:
+				delete(releases, chosen)
 
+		releases.listbox.delete_action = delete_selected
+	show_modal(releases)
 
-# ----------------------------------------------------------------------
-# createrepo.py: Create a new repository.
-# ----------------------------------------------------------------------
 
 def valid_repo_name(name):
 	return bool(re.fullmatch(r"[A-Za-z0-9._-]+", name or "")) and name not in (".", "..")
@@ -906,7 +894,6 @@ class CreateRepoDialog(AccessibleDialog):
 
 
 def create_repository(parent=None):
-	"""Returns the new repository's data, or None."""
 	dialog = CreateRepoDialog(parent)
 	try:
 		if dialog.ShowModal() == wx.ID_OK:
@@ -916,15 +903,10 @@ def create_repository(parent=None):
 	return None
 
 
-# ----------------------------------------------------------------------
-# fileviewer.py: View and edit one file of a repository.
-# ----------------------------------------------------------------------
-
 MAX_VIEW_BYTES = 1024 * 1024
 
 
 class SaveChangesDialog(AccessibleDialog):
-	"""Asks what to do with unsaved changes. Escape goes back to the file without doing either."""
 
 	def __init__(self, parent, name):
 		super().__init__(parent, _("Save changes?"), resizable=False)
@@ -950,10 +932,6 @@ class SaveChangesDialog(AccessibleDialog):
 
 
 class FileViewDialog(AccessibleDialog):
-	"""Shows a file in a text box. Writers can edit it and commit the change.
-
-	Shortcuts: Ctrl+F find, F3 find next, Ctrl+G go to line, Ctrl+S commit.
-	"""
 
 	def __init__(self, parent, ctx, entry):
 		super().__init__(parent, entry["name"], (780, 600))
@@ -1002,7 +980,6 @@ class FileViewDialog(AccessibleDialog):
 			self.text.SetValue(_("Loading..."))
 			self._load()
 
-	# --- loading -----------------------------------------------------
 	def _load(self):
 		def work():
 			return gh(
@@ -1036,7 +1013,6 @@ class FileViewDialog(AccessibleDialog):
 
 		self.run(work, done)
 
-	# --- keyboard ----------------------------------------------------
 	def _on_char_hook(self, event):
 		code = event.GetKeyCode()
 		if event.ControlDown() and code == ord("F"):
@@ -1050,7 +1026,6 @@ class FileViewDialog(AccessibleDialog):
 		else:
 			event.Skip()
 
-	# --- searching ---------------------------------------------------
 	def on_find(self, event):
 		if not self.is_text:
 			ui.message(_("There is no text to search."))
@@ -1068,8 +1043,6 @@ class FileViewDialog(AccessibleDialog):
 
 	def _find_from_caret(self):
 		content = self.text.GetValue()
-		# Search the text as it is: lower-casing it first can change its length for some letters, which
-		# would put the selection in the wrong place.
 		pattern = re.compile(re.escape(self._last_search), re.IGNORECASE)
 		start_sel, end_sel = self.text.GetSelection()
 		start = end_sel if end_sel > start_sel else self.text.GetInsertionPoint()
@@ -1115,7 +1088,6 @@ class FileViewDialog(AccessibleDialog):
 		self.text.ShowPosition(position)
 		ui.message(_("Line {line}: {text}").format(line=number, text=self.text.GetLineText(number - 1)))
 
-	# --- saving ------------------------------------------------------
 	def can_close(self):
 		if not (self.is_text and self.can_edit and self.text.IsModified()):
 			return True
@@ -1126,7 +1098,6 @@ class FileViewDialog(AccessibleDialog):
 		if answer == wx.ID_NO:
 			return True
 		if answer == wx.ID_YES:
-			# The window closes itself once GitHub has accepted the change, so a failed save loses nothing.
 			wx.CallAfter(self.on_save, None, True)
 		return False
 
@@ -1168,7 +1139,6 @@ class FileViewDialog(AccessibleDialog):
 			done,
 		)
 
-	# --- other actions -----------------------------------------------
 	def on_copy_url(self, event):
 		url = self.entry.get("download_url") or (
 			f"https://raw.githubusercontent.com/{self.ctx.full}/{q(self.ctx.ref, '/')}/"
@@ -1183,7 +1153,7 @@ class FileViewDialog(AccessibleDialog):
 			ui.message(_("There is no text content to copy."))
 
 	def on_download(self, event):
-		from .repos import download_file
+		pass
 		download_file(
 			content_url(self.ctx.full, self.entry["path"]), self.entry["name"],
 			accept="application/vnd.github.raw+json",
@@ -1191,7 +1161,7 @@ class FileViewDialog(AccessibleDialog):
 		)
 
 	def on_history(self, event):
-		from .repos import show_commits
+		pass
 		show_commits(self, self.ctx.full, self.ctx.ref, self.entry["path"])
 
 	def on_browser(self, event):
@@ -1200,10 +1170,6 @@ class FileViewDialog(AccessibleDialog):
 			f"{q(self.entry['path'], '/')}"
 		)
 
-
-# ----------------------------------------------------------------------
-# itemactions.py: Actions for one file or folder of the repository browser.
-# ----------------------------------------------------------------------
 
 MAX_UPLOAD_BYTES = 50 * 1024 * 1024
 MAX_FOLDER_FILES = 3000
@@ -1216,10 +1182,6 @@ def _join(base, name):
 
 
 def collect_folder(root):
-	"""List the files of a local folder: (full_path, relative_path_with_slashes, size).
-
-	Returns (files, too_big, truncated). The .git folder and links are left out.
-	"""
 	files, too_big, truncated = [], [], False
 	for current, dirs, names in os.walk(root):
 		dirs[:] = sorted(d for d in dirs if d not in SKIPPED_FOLDERS and not os.path.islink(os.path.join(current, d)))
@@ -1243,12 +1205,10 @@ def collect_folder(root):
 
 
 class ItemActions:
-	"""Everything in the file list's context menu. `dlg` is the RepoBrowserDialog."""
 
 	def __init__(self, dlg):
 		self.dlg = dlg
 
-	# --- helpers -----------------------------------------------------
 	@property
 	def full(self):
 		return self.dlg.full
@@ -1266,9 +1226,7 @@ class ItemActions:
 			f"https://raw.githubusercontent.com/{self.full}/{q(self.ref, '/')}/{q(entry['path'], '/')}"
 		)
 
-	# --- the menu ----------------------------------------------------
 	def menu_entries(self, entry):
-		"""Menu entries for the selected file or folder. (More Options is a button, not part of this menu.)"""
 		d = self.dlg
 		write = d.can_write
 		kind = entry.get("type")
@@ -1326,9 +1284,8 @@ class ItemActions:
 				]
 		return items
 
-	# --- simple actions ------------------------------------------------
 	def history(self, entry):
-		from .repos import show_commits
+		pass
 		show_commits(self.dlg, self.full, self.ref, entry["path"])
 
 	def properties(self, entry):
@@ -1369,7 +1326,7 @@ class ItemActions:
 		self.dlg.run(work, done)
 
 	def download_file(self, entry):
-		from .repos import download_file
+		pass
 		download_file(
 			content_url(self.full, entry["path"]), entry["name"],
 			accept="application/vnd.github.raw+json",
@@ -1377,7 +1334,6 @@ class ItemActions:
 		)
 
 	def download_folder(self, entry):
-		"""Save a whole folder as one ZIP file in the Downloads folder."""
 		full, ref, root = self.full, self.ref, entry["path"]
 		ui.message(_("Preparing {name}...").format(name=entry["name"]))
 
@@ -1425,7 +1381,6 @@ class ItemActions:
 
 		self.dlg.run(work, done)
 
-	# --- uploads -------------------------------------------------------
 	def upload_files(self, target=None):
 		d = self.dlg
 		base = d.path if target is None else target
@@ -1457,7 +1412,6 @@ class ItemActions:
 		)
 
 	def upload_folder(self, target=None):
-		"""Upload a whole folder from this computer, keeping its structure, in one commit."""
 		d = self.dlg
 		base = d.path if target is None else target
 		dialog = wx.DirDialog(d, _("Choose the folder to upload"), style=wx.DD_DEFAULT_STYLE | wx.DD_DIR_MUST_EXIST)
@@ -1497,16 +1451,12 @@ class ItemActions:
 		)
 
 	def _commit_local_files(self, pairs, message, summary):
-		"""Upload [(local_path, repository_path)] as one commit, or file by file in an empty repository.
-
-		A progress window with a progress bar and a rising beep is shown while it runs."""
 		d = self.dlg
 		full, ref = self.full, self.ref
 		total = len(pairs)
 
 		def work(post, cancel):
 			failed = []
-			# Every file counts a little extra, so many tiny files still move the bar.
 			weights = []
 			for path, _remote in pairs:
 				try:
@@ -1522,7 +1472,6 @@ class ItemActions:
 
 			branch = gh("GET", f"/repos/{full}/branches/{q(ref, '/')}") if ref else Result(404, None, {})
 			if not branch.ok and branch.code in (404, 409, 422):
-				# An empty repository has no branch yet: the contents API can still create files.
 				ok = 0
 				cancelled = False
 				for number, (path, remote) in enumerate(pairs, 1):
@@ -1547,7 +1496,6 @@ class ItemActions:
 			entries = []
 			for number, (path, remote) in enumerate(pairs, 1):
 				if cancel.is_set():
-					# Nothing is committed yet, so cancelling leaves the repository exactly as it was.
 					return Result(200, (0, failed, True), {})
 				show(number, os.path.basename(path), 95)
 				try:
@@ -1588,7 +1536,6 @@ class ItemActions:
 
 		run_with_progress(d, _("Uploading"), _("Uploading {count} files...").format(count=total), work, done)
 
-	# --- rename, move, duplicate, delete ---------------------------------
 	def rename(self, entry, duplicate=False):
 		d = self.dlg
 		full, ref, old = self.full, self.ref, entry["path"]
@@ -1698,19 +1645,7 @@ class ItemActions:
 		d.run(work, done)
 
 
-# ----------------------------------------------------------------------
-# repoactions.py: Actions on one repository, shared by My Repositories and the repository browser.
-# ----------------------------------------------------------------------
-
 class RepoActions:
-	"""Everything you can do to a repository, wired to a parent window.
-
-	dialog      the window that owns any sub window and runs background work
-	repo        the repository payload; kept up to date after every change
-	on_changed  called with the new payload after a successful change
-	on_deleted  called after the repository was deleted
-	ref_fn      returns the branch to use for the README and the download
-	"""
 
 	def __init__(self, dialog, repo, on_changed=None, on_deleted=None, ref_fn=None):
 		self.dialog = dialog
@@ -1718,9 +1653,8 @@ class RepoActions:
 		self.on_changed = on_changed
 		self.on_deleted = on_deleted
 		self.ref_fn = ref_fn
-		self.starred = None  # None until checked
+		self.starred = None
 
-	# --- helpers -----------------------------------------------------
 	@property
 	def full(self):
 		return self.repo["full_name"]
@@ -1729,7 +1663,6 @@ class RepoActions:
 		return (self.ref_fn() if self.ref_fn else None) or self.repo.get("default_branch") or ""
 
 	def _need_maintain(self):
-		"""Description, website address and topics: maintain or admin role."""
 		if access_level(self.repo) in ("admin", "maintain"):
 			return True
 		ui.message(_("You need maintain or admin access to {name} to do that.").format(name=self.full))
@@ -1759,7 +1692,6 @@ class RepoActions:
 
 		self.dialog.run(lambda: gh("PATCH", f"/repos/{old_full}", body=body), done)
 
-	# --- the actions ---------------------------------------------------
 	def open(self):
 		open_repo(self.dialog, self.full)
 
@@ -1948,9 +1880,7 @@ class RepoActions:
 		branch = self.ref() or "main"
 		copy_to_clipboard(f"https://github.com/{self.full}/archive/refs/heads/{q(branch, '/')}.zip", _("ZIP link copied."))
 
-	# --- star ----------------------------------------------------------
 	def check_star(self, done=None):
-		"""Find out whether you starred this repository, then call done()."""
 		if not has_token():
 			if done:
 				done()
@@ -1965,7 +1895,6 @@ class RepoActions:
 		self.dialog.run(lambda: gh("GET", f"/user/starred/{self.full}"), got)
 
 	def toggle_star(self, after=None):
-		"""Star or unstar the repository. after() is called once it worked."""
 		if self.starred is None:
 			ui.message(_("Still checking star status."))
 			return
@@ -1982,9 +1911,7 @@ class RepoActions:
 
 		self.dialog.run(lambda: gh(method, f"/user/starred/{self.full}"), done)
 
-	# --- menus -------------------------------------------------------------
 	def menu_entries(self):
-		"""The repository menu, in the order GitHub for NVDA documents it."""
 		entries = [
 			(_("&Open Repository"), self.open),
 			(_("Re&name Repository"), self.rename),
@@ -2015,13 +1942,7 @@ class RepoActions:
 		return entries
 
 
-# ----------------------------------------------------------------------
-# repobrowser.py: Repository browser, used for your own repositories and other people's.
-# ----------------------------------------------------------------------
-
-
 def star_count_text(count):
-	"""'1 star' for one star, '0 stars', '2 stars' and so on for any other number."""
 	try:
 		count = int(count or 0)
 	except (TypeError, ValueError):
@@ -2030,7 +1951,6 @@ def star_count_text(count):
 
 
 def repo_label(r):
-	"""One line for a repository: name, language, stars, (Private), description."""
 	description = r.get("description") or _("No description")
 	parts = [
 		str(r.get("full_name")), r.get("language") or _("no language"),
@@ -2043,15 +1963,6 @@ def repo_label(r):
 
 
 def repo_info_text(repo, can_write=None, can_admin=None):
-	"""The repository information, one fact per line, for example:
-
-	Mahadeesh18/ComputerShortcuts
-	description: ...
-	visibility: Public.
-	Default branch: main.
-	Stars: 1.
-	...
-	Your access: admin."""
 	license_name = (repo.get("license") or {}).get("name") or _("none")
 	topics = ", ".join(repo.get("topics") or []) or _("none")
 	flags = (_(", archived") if repo.get("archived") else "") + (_(", fork") if repo.get("fork") else "")
@@ -2077,7 +1988,6 @@ def repo_info_text(repo, can_write=None, can_admin=None):
 
 
 class RepoBrowserDialog(AccessibleDialog):
-	"""Browse folders and files, and work with a repository."""
 
 	def __init__(self, parent, repo, ref=None, path="", open_file=None):
 		super().__init__(parent, repo["full_name"], (800, 660))
@@ -2091,7 +2001,7 @@ class RepoBrowserDialog(AccessibleDialog):
 		self.has_token = has_token()
 		self._open_after_load = open_file
 		self._load_id = 0
-		self._gone = {}  # path -> time, for files or folders just deleted that GitHub may still list
+		self._gone = {}
 		self.items = ItemActions(self)
 		self.actions = RepoActions(
 			self, repo, on_changed=self._repo_changed, on_deleted=lambda: self.EndModal(wx.ID_CANCEL),
@@ -2106,7 +2016,6 @@ class RepoBrowserDialog(AccessibleDialog):
 		)
 		sizer.Add(self.info, 0, wx.EXPAND | wx.ALL, PAD)
 		sizer.Add(wx.StaticText(self, label=_("&Search files in this folder:")), 0, wx.LEFT, PAD)
-		# A plain box, like the search box in My Repositories: focus leaves it only with Tab.
 		self.search = wx.TextCtrl(self)
 		self.search.Bind(wx.EVT_TEXT, self._on_search_text)
 		sizer.Add(self.search, 0, wx.EXPAND | wx.ALL, PAD)
@@ -2129,11 +2038,9 @@ class RepoBrowserDialog(AccessibleDialog):
 		self.add_button(row, _("A&ctions"), self.on_actions)
 		self.add_button(row, _("Rel&eases"), self.on_releases)
 		self.add_button(row, _("&View Stars"), self.on_stars)
-		# Star and Unstar are one button that changes its name, like Follow and Unfollow.
 		self.btn_star = self.add_button(row, _("&Star"), self.on_star)
 		self.btn_star.Enable(False)
 		self.btn_star.Show(self.has_token)
-		# More Options holds the file and branch actions, so only people with write access (or more) get the button.
 		self.btn_more = self.add_button(row, _("&More Options"), self.on_more_options)
 		self.btn_more.Show(bool(self._more_entries()))
 		row.Add(self.close_button(), 0, wx.ALL, 3)
@@ -2144,11 +2051,9 @@ class RepoBrowserDialog(AccessibleDialog):
 			self.actions.check_star(self._update_star_button)
 		self.load_dir(path)
 
-	# --- context for sub windows ---------------------------------------
 	def context(self):
 		return FileContext(self.full, self.ref, self.can_write)
 
-	# --- navigation ----------------------------------------------------
 	def load_dir(self, path, select_name=None, _attempt=0):
 		if not _attempt:
 			ui.message(_("Loading files..."))
@@ -2163,7 +2068,6 @@ class RepoBrowserDialog(AccessibleDialog):
 			if res.code in (404, 409) and "empty" in message:
 				data = []
 			elif res.ok and isinstance(res.data, dict) and res.data.get("type") == "file":
-				# The path points at a file: show its folder and open the file.
 				parent_path = os.path.dirname(path)
 				self._open_after_load = res.data
 				self.load_dir(parent_path, select_name=res.data.get("name"))
@@ -2173,14 +2077,12 @@ class RepoBrowserDialog(AccessibleDialog):
 				return
 			else:
 				data = res.data
-			# GitHub can list a file or folder for a moment after it was deleted; hide those.
 			now = time.time()
 			listed = {e.get("path") for e in data}
 			for gone in list(self._gone):
 				if gone not in listed or now - self._gone[gone] > 120:
 					self._gone.pop(gone, None)
 			data = [e for e in data if e.get("path") not in self._gone]
-			# A file that was just created may not be listed yet: look again a few times, quietly.
 			if select_name and _attempt < 4 and all(e.get("name") != select_name for e in data):
 				wx.CallLater(1500, lambda: self.alive and load_id == self._load_id and self.load_dir(path, select_name, _attempt + 1))
 			data = sorted(data, key=lambda e: (e.get("type") != "dir", e.get("name", "").lower()))
@@ -2214,7 +2116,6 @@ class RepoBrowserDialog(AccessibleDialog):
 		return _("File: {name}, {size}").format(name=e["name"], size=format_size(e.get("size")))
 
 	def _show_entries(self, select_name=None):
-		"""Fill the file list with the entries of this folder that match the search box."""
 		words = self.search.GetValue().lower().split()
 		self.shown = [e for e in self.entries if all(w in e.get("name", "").lower() for w in words)]
 		self.listbox.Set([self._entry_label(e) for e in self.shown])
@@ -2276,7 +2177,6 @@ class RepoBrowserDialog(AccessibleDialog):
 		else:
 			ui.message(_("Already at the top folder."))
 
-	# --- branches ---------------------------------------------------------
 	def on_branch(self, event):
 		ui.message(_("Loading branches..."))
 
@@ -2346,39 +2246,35 @@ class RepoBrowserDialog(AccessibleDialog):
 
 		self.run(lambda: gh("DELETE", f"/repos/{self.full}/git/refs/heads/{q(deleted, '/')}"), done)
 
-	# --- windows ------------------------------------------------------------
 	def on_commits(self, event):
-		from .repos import show_commits
+		pass
 		show_commits(self, self.full, self.ref, self.path)
 
 	def on_issues(self, event):
-		from .conversation import show_issues
+		pass
 		show_issues(self, self.full, self.can_write)
 
 	def on_pulls(self, event):
-		from .conversation import show_pulls
+		pass
 		show_pulls(self, self.full, self.ref, self.repo.get("default_branch", ""), self.can_write)
 
 	def on_actions(self, event):
-		from .conversation import show_runs
+		pass
 		show_runs(self, self.full, self.ref, self.can_write)
 
 	def on_releases(self, event):
-		from .repos import show_releases
+		pass
 		show_releases(self, self.full, self.can_write, self.ref)
 
 	def on_stars(self, event):
-		"""List everybody who starred this repository, like the Followers list."""
-		from .profile import show_user_list
+		from .notify import show_user_list
 		show_user_list(
 			self, "", "stargazers", _("People who starred {repo}").format(repo=self.full),
 			url=f"/repos/{self.full}/stargazers", empty=_("Nobody has starred this repository yet."),
 			expected=int(self.repo.get("stargazers_count", 0) or 0),
 		)
 
-	# --- menus --------------------------------------------------------------
 	def _repo_changed(self, repo):
-		"""Refresh the window after the repository was renamed, edited or archived."""
 		self.repo = repo
 		self.actions.repo = repo
 		self.full = repo["full_name"]
@@ -2392,9 +2288,7 @@ class RepoBrowserDialog(AccessibleDialog):
 			self._button_row.Layout()
 			self.Layout()
 
-	# --- star ----------------------------------------------------------
 	def _update_star_button(self):
-		"""Name the Star button after what it will do now."""
 		if self._dead or self.actions.starred is None:
 			return
 		self.btn_star.SetLabel(_("Un&star") if self.actions.starred else _("&Star"))
@@ -2412,7 +2306,6 @@ class RepoBrowserDialog(AccessibleDialog):
 		self.actions.toggle_star(after=changed)
 
 	def _more_entries(self):
-		"""The repository-wide write actions."""
 		if not self.can_write:
 			return []
 		return [
@@ -2425,7 +2318,6 @@ class RepoBrowserDialog(AccessibleDialog):
 		]
 
 	def on_more_options(self, event):
-		"""The More Options menu: everything the buttons and the repository menu do not cover."""
 		entries = self._more_entries()
 		if not entries:
 			ui.message(_("You need write access to this repository to use More Options."))
@@ -2436,7 +2328,6 @@ class RepoBrowserDialog(AccessibleDialog):
 			self.popup_menu(entries)
 
 	def on_item_menu(self, event):
-		"""Applications key (or right click) on a file or folder: a menu for that item."""
 		entry = self._selected()
 		if entry is None:
 			self.on_more_options(event)
@@ -2444,7 +2335,6 @@ class RepoBrowserDialog(AccessibleDialog):
 		entries = self.items.menu_entries(entry)
 		self.popup_menu(entries, self.menu_position(event, self.listbox))
 
-	# --- write operations ------------------------------------------------------
 	def on_new_file(self, target=None):
 		base = self.path if target is None else target
 		values = ask_form(
@@ -2502,7 +2392,6 @@ class RepoBrowserDialog(AccessibleDialog):
 			ui.message(_("Type a folder name."))
 			return
 		relative = (base + "/" if base else "") + folder
-		# Git cannot store an empty folder, so GitHub's own web page adds a placeholder file. Do the same.
 		placeholder = relative + "/.gitkeep"
 		ui.message(_("Creating folder..."))
 
@@ -2541,7 +2430,6 @@ class RepoBrowserDialog(AccessibleDialog):
 			return
 		entry = self._selected()
 		if entry and entry.get("type") == "dir":
-			# The Delete key deletes a folder too, the same as Delete Folder in the Applications key menu.
 			self.items.delete_folder(entry)
 			return
 		if not entry or entry.get("type") != "file":
@@ -2573,10 +2461,6 @@ class RepoBrowserDialog(AccessibleDialog):
 		)
 
 
-# ----------------------------------------------------------------------
-# Generic list of repositories fetched from an API endpoint
-# ----------------------------------------------------------------------
-
 def show_repo_list(parent, title, url, params=None, empty=None, unwrap_items=False):
 	from .core import PagedListDialog
 
@@ -2591,11 +2475,8 @@ def show_repo_list(parent, title, url, params=None, empty=None, unwrap_items=Fal
 	def bookmark(dlg, repo):
 		ui.message(_("Bookmark added") if toggle_bookmark(repo["full_name"]) else _("Bookmark removed"))
 
-	# Whether you starred each repository shown so far: {full name: True/False}. The Star button turns
-	# into Unstar (and back) for the selected repository. This works for any repository, including the
-	# ones that belong to an organization.
 	stars = {}
-	problems = {}  # why a star check failed, so the person hears the reason
+	problems = {}
 
 	def star_label(repo):
 		if repo is not None and stars.get(repo["full_name"].lower()):
@@ -2654,22 +2535,15 @@ def show_repo_list(parent, title, url, params=None, empty=None, unwrap_items=Fal
 	if has_token():
 		actions.append((star_label, star))
 	show_modal(PagedListDialog(
-		parent, title, fetch, repo_label, actions, empty=empty or _("No repositories found."),
+		parent, title, fetch, repo_label, actions, empty=empty or _("No repositories."),
 		on_select=on_select,
 	))
 
 
-# ----------------------------------------------------------------------
-# myrepos.py: My Repositories: list, search, sort, open, create and delete.
-# ----------------------------------------------------------------------
+_sort_index = 0
 
-_sort_index = 0  # remembered while NVDA runs
-
-# GitHub's repository list is slow to notice a repository that was just created or deleted (it can take
-# several seconds). These remember such changes so every list shows them at once; an entry is dropped as
-# soon as GitHub's own list agrees, or after two minutes.
-_created_repos = {}  # full_name -> (payload, time)
-_deleted_repos = {}  # full_name -> time
+_created_repos = {}
+_deleted_repos = {}
 _GHOST_SECONDS = 120
 _my_repos_dialog = None
 
@@ -2699,22 +2573,18 @@ def note_repo_deleted(full_name):
 
 
 def apply_repo_changes(repos):
-	"""Fix a list from GitHub with the changes it has not caught up with yet.
-
-	Returns (repos, waiting) where waiting is True while GitHub still disagrees.
-	"""
 	_expire_ghosts()
 	names = {r.get("full_name") for r in repos}
 	waiting = False
 	for name in list(_deleted_repos):
 		if name not in names:
-			_deleted_repos.pop(name, None)  # GitHub caught up
+			_deleted_repos.pop(name, None)
 		else:
 			waiting = True
 	result = [r for r in repos if r.get("full_name") not in _deleted_repos]
 	for name, (payload, _t) in list(_created_repos.items()):
 		if name in names:
-			_created_repos.pop(name, None)  # GitHub caught up
+			_created_repos.pop(name, None)
 		else:
 			result.insert(0, payload)
 			waiting = True
@@ -2723,13 +2593,12 @@ def apply_repo_changes(repos):
 
 def sort_names():
 	return [
-		_("Name (A-Z)"), _("Name (Z-A)"), _("Recently updated"), _("Least recently updated"),
+		_("Name (Ascending)"), _("Name (Descending)"), _("Recently updated"), _("Least recently updated"),
 		_("Private only"), _("Public only"), _("Forks only"), _("Archived only"),
 	]
 
 
 def sort_repos(repos, sort_index, query=""):
-	"""Filter and order repositories. sort_index refers to sort_names()."""
 	query = (query or "").strip().lower()
 	out = [r for r in repos if query in r.get("full_name", "").lower()] if query else list(repos)
 	if sort_index == 4:
@@ -2760,7 +2629,6 @@ def repo_row(r, my_login=""):
 		extras.append(_("fork"))
 	if r.get("archived"):
 		extras.append(_("archived"))
-	# For example: computershortcut, Lua, 1 star, Public
 	return (
 		f"{name}, {r.get('language') or _('no language')}, {star_count_text(r.get('stargazers_count', 0))}, {visibility}"
 		+ (", " + ", ".join(extras) if extras else "")
@@ -2771,11 +2639,10 @@ class MyReposDialog(AccessibleDialog):
 	def __init__(self, parent):
 		super().__init__(parent, _("My Repositories"), (680, 580))
 		self._retry_timer = None
-		self.server_raw = []  # the list exactly as GitHub last sent it
+		self.server_raw = []
 		self.raw, self.display, self.my_login = [], [], ""
 		sizer = wx.BoxSizer(wx.VERTICAL)
 		row = wx.BoxSizer(wx.HORIZONTAL)
-		# Sort by comes first so it is the first stop of the Tab key, before the search box.
 		row.Add(wx.StaticText(self, label=_("S&ort by:")), 0, wx.ALIGN_CENTER_VERTICAL | wx.ALL, PAD)
 		self.sort = wx.Choice(self, choices=sort_names())
 		self.sort.SetSelection(_sort_index)
@@ -2823,20 +2690,17 @@ class MyReposDialog(AccessibleDialog):
 		return None
 
 	def show_local_changes(self, keep=None):
-		"""Show a repository that was just created or deleted at once, without waiting for GitHub."""
 		old_index = self.listbox.GetSelection()
 		keep = keep or self._selected_name()
 		self.raw, waiting = apply_repo_changes(self.server_raw)
 		self.render(keep)
 		names = [r.get("full_name") for r in self.display]
 		if self.display and keep not in names and old_index != wx.NOT_FOUND:
-			# The selected repository is gone: stay near where it was instead of jumping to the top.
 			self.listbox.SetSelection(min(old_index, len(self.display) - 1))
 		if waiting:
 			self._schedule_recheck(1)
 
 	def _schedule_recheck(self, attempt):
-		"""Quietly ask GitHub again a few times until its list matches what we changed."""
 		if attempt > 6:
 			return
 		if self._retry_timer is not None:
@@ -2848,7 +2712,6 @@ class MyReposDialog(AccessibleDialog):
 			ui.message(_("Fetching repositories..."))
 
 		def work():
-			# Who I am and the repositories are asked for at the same time.
 			me, repos = run_parallel([
 				lambda: gh("GET", "/user"),
 				lambda: gh_paged("/user/repos", {"sort": "updated", "affiliation": "owner,collaborator,organization_member"}, max_items=3000),
@@ -2911,7 +2774,6 @@ class MyReposDialog(AccessibleDialog):
 		return self.display[i]
 
 	def _actions(self, repo):
-		# The deleted repository is already hidden by RepoActions.delete (note_repo_deleted), so no reload is needed.
 		return RepoActions(self, repo, on_changed=lambda r: self.render(r.get("full_name")), on_deleted=lambda: None)
 
 	def on_open(self, event):
@@ -2925,13 +2787,11 @@ class MyReposDialog(AccessibleDialog):
 			return
 		position = self.menu_position(event, self.listbox)
 		actions = self._actions(repo)
-		# Learn whether the repository is starred first, so the menu says Star or Unstar correctly.
 		actions.check_star(lambda: self.popup_menu(actions.menu_entries(), position))
 
 	def on_create(self, event):
 		created = create_repository(self)
 		if created and isinstance(created, dict) and created.get("full_name"):
-			# Show it straight away; GitHub's own list needs a few seconds to include it.
 			note_repo_created(created)
 			ui.message(_("Repository {name} created and added to the list.").format(name=created["full_name"]))
 			self.listbox.SetFocus()
@@ -2948,12 +2808,7 @@ def show_my_repos(parent=None):
 	show_modal(MyReposDialog(parent))
 
 
-# ----------------------------------------------------------------------
-# navigation.py: Open repositories and any pasted GitHub link.
-# ----------------------------------------------------------------------
-
 def open_repo(parent, full_name, ref=None, path="", open_file=None):
-	"""Fetch fresh details for owner/name and open the repository browser."""
 
 	ui.message(_("Opening {name}...").format(name=full_name))
 
@@ -2967,7 +2822,6 @@ def open_repo(parent, full_name, ref=None, path="", open_file=None):
 
 
 def open_blob_or_tree(parent, ref):
-	"""Open a github.com/.../blob/... or /tree/... link."""
 	full = ref.full_name
 	ui.message(_("Opening {name}...").format(name=full))
 
@@ -2988,7 +2842,6 @@ def open_blob_or_tree(parent, ref):
 			return
 		branch, path, payload = resolved
 		if isinstance(payload, dict) and payload.get("type") == "file":
-			# Show the folder the file is in, so Escape from the viewer leaves you next to it.
 			show_modal(RepoBrowserDialog(parent, repo, branch, path.rpartition("/")[0], payload))
 		else:
 			show_modal(RepoBrowserDialog(parent, repo, branch, path))
@@ -2997,24 +2850,2081 @@ def open_blob_or_tree(parent, ref):
 
 
 def open_link(parent, text):
-	"""Open whatever a pasted GitHub address points at. Returns False if it is not one."""
 	ref = parse_github_link(text)
 	if ref is None:
 		return False
 	if ref.kind == "repo":
 		open_repo(parent, ref.full_name)
 	elif ref.kind == "user":
-		from .profile import show_user
+		from .notify import show_user
 		show_user(parent, ref.owner)
 	elif ref.kind in ("issue", "pull"):
-		from .conversation import show_conversation
+		pass
 		show_conversation(parent, ref.full_name, ref.number, ref.kind == "pull")
 	elif ref.kind == "commit":
-		from .repos import show_commit
+		pass
 		show_commit(parent, ref.full_name, ref.number)
 	elif ref.kind in ("blob", "tree"):
 		open_blob_or_tree(parent, ref)
 	elif ref.kind == "run":
-		from .conversation import show_run
+		pass
 		show_run(parent, ref.full_name, ref.number)
 	return True
+
+
+_MERGE_STATES = {
+	"clean": lambda: _("Ready to merge."),
+	"dirty": lambda: _("Has merge conflicts that must be resolved."),
+	"blocked": lambda: _("Merging is blocked by required reviews or checks."),
+	"behind": lambda: _("The branch is behind its base branch."),
+	"unstable": lambda: _("Some checks are failing, but merging is possible."),
+	"draft": lambda: _("This is a draft and cannot be merged yet."),
+	"has_hooks": lambda: _("Ready to merge."),
+}
+
+
+def user_login(item):
+	return (item.get("user") or {}).get("login", _("unknown"))
+
+
+def conversation_state(issue, pr):
+	if pr and pr.get("merged"):
+		return _("merged")
+	if issue.get("state") == "open":
+		return _("open, draft") if pr and pr.get("draft") else _("open")
+	return _("closed")
+
+
+def review_summary(reviews):
+	latest = {}
+	for review in reviews or []:
+		who = (review.get("user") or {}).get("login")
+		state = review.get("state")
+		if not who or state in ("PENDING", "COMMENTED"):
+			continue
+		if state == "DISMISSED":
+			latest.pop(who, None)
+		else:
+			latest[who] = state
+	approved = sorted(w for w, s in latest.items() if s == "APPROVED")
+	changes = sorted(w for w, s in latest.items() if s == "CHANGES_REQUESTED")
+	return approved, changes
+
+
+def compose_conversation(issue, pr=None, comments=(), files=None, reviews=(), inline=()):
+	pr = pr or {}
+	lines = [
+		f"#{issue['number']} {issue['title']}",
+		_("State: {state}. Opened by {author} on {date}.").format(
+			state=conversation_state(issue, pr), author=user_login(issue), date=format_date(issue.get("created_at"))
+		),
+	]
+	labels = ", ".join(label["name"] for label in issue.get("labels") or [] if isinstance(label, dict))
+	if labels:
+		lines.append(_("Labels: {labels}").format(labels=labels))
+	assignees = ", ".join(a["login"] for a in issue.get("assignees") or [])
+	if assignees:
+		lines.append(_("Assigned to: {names}").format(names=assignees))
+	if issue.get("milestone"):
+		lines.append(_("Milestone: {title}").format(title=issue["milestone"].get("title", "")))
+	if issue.get("locked"):
+		lines.append(_("This conversation is locked."))
+	if pr:
+		lines.append(_("Branches: {head} into {base}.").format(
+			head=(pr.get("head") or {}).get("label", "?"), base=(pr.get("base") or {}).get("label", "?")
+		))
+		lines.append(_("Changes: {additions} additions, {deletions} deletions in {files} files, {commits} commits.").format(
+			additions=pr.get("additions", 0), deletions=pr.get("deletions", 0),
+			files=pr.get("changed_files", 0), commits=pr.get("commits", 0),
+		))
+		if pr.get("merged"):
+			lines.append(_("This pull request has been merged."))
+		elif issue.get("state") == "open":
+			state = pr.get("mergeable_state")
+			if pr.get("mergeable") is None and state in (None, "unknown"):
+				lines.append(_("Merge status is still being calculated. Refresh in a moment."))
+			elif state in _MERGE_STATES:
+				lines.append(_MERGE_STATES[state]())
+			elif pr.get("mergeable") is False:
+				lines.append(_("Has merge conflicts that must be resolved."))
+		approved, changes = review_summary(reviews)
+		if approved:
+			lines.append(_("Approved by: {names}").format(names=", ".join(approved)))
+		if changes:
+			lines.append(_("Changes requested by: {names}").format(names=", ".join(changes)))
+	lines += ["", _("Description:"), issue.get("body") or _("No description provided.")]
+	for number, comment in enumerate(comments, 1):
+		lines += [
+			"", _("Comment {number} by {author} on {date}:").format(
+				number=number, author=user_login(comment), date=format_date(comment.get("created_at"))
+			),
+			comment.get("body") or "",
+		]
+	written = [r for r in reviews or [] if r.get("state") != "PENDING" and (r.get("body") or r.get("state") != "COMMENTED")]
+	if written:
+		lines += ["", _("Reviews:")]
+		for review in written:
+			lines += [
+				_("Review by {author} on {date}: {state}").format(
+					author=user_login(review), date=format_date(review.get("submitted_at")),
+					state=(review.get("state") or "").replace("_", " ").lower(),
+				),
+				review.get("body") or "",
+			]
+	if inline:
+		lines += ["", _("Comments on the code:")]
+		for comment in inline:
+			where = comment.get("path", "")
+			line = comment.get("line") or comment.get("original_line")
+			if line:
+				where += _(" line {line}").format(line=line)
+			lines += [
+				_("{where}, by {author} on {date}:").format(
+					where=where, author=user_login(comment), date=format_date(comment.get("created_at"))
+				),
+				comment.get("body") or "",
+			]
+	if files:
+		lines += ["", _("Files changed:")]
+		for f in files:
+			lines.append(f"{f['status']}: {f['filename']} (+{f['additions']} -{f['deletions']})")
+		if len(files) >= 100:
+			lines.append(_("Only the first 100 files are listed."))
+	return "\n".join(lines)
+
+
+class ConversationDialog(AccessibleDialog):
+
+	def __init__(self, parent, full, number, is_pr=False, thread_id=None):
+		title = _("Pull request #{number}") if is_pr else _("Issue #{number}")
+		super().__init__(parent, title.format(number=number), (800, 620))
+		self.full, self.number, self.is_pr, self.thread_id = full, number, is_pr, thread_id
+		self.issue, self.pr = {}, {}
+		self._marked_read = False
+		sizer = wx.BoxSizer(wx.VERTICAL)
+		sizer.Add(wx.StaticText(self, label=_("&Details and conversation:")), 0, wx.ALL, PAD)
+		self.text = wx.TextCtrl(self, value=_("Loading..."), style=wx.TE_MULTILINE | wx.TE_READONLY)
+		sizer.Add(self.text, 1, wx.EXPAND | wx.ALL, PAD)
+		row = wx.WrapSizer(wx.HORIZONTAL)
+		self.btn_comment = self.add_button(row, _("Add &Comment"), self.on_comment)
+		self.btn_state = self.add_button(row, _("Close or Re&open"), self.on_toggle_state)
+		self.btn_review = self.btn_merge = None
+		if is_pr:
+			self.btn_review = self.add_button(row, _("Submit &Review"), self.on_review)
+			self.btn_merge = self.add_button(row, _("&Merge Pull Request"), self.on_merge)
+		self.btn_conflicts = None
+		if is_pr:
+			self.btn_conflicts = self.add_button(row, _("Resolve Con&flicts"), self.on_conflicts)
+			self.btn_conflicts.Show(False)
+		self.btn_more = self.add_button(row, _("M&ore Actions..."), self.on_more)
+		row.Add(self.close_button(), 0, wx.ALL, 3)
+		sizer.Add(row, 0, wx.ALIGN_CENTER)
+		self.layout(sizer, focus=self.text)
+		self._set_actions_enabled(False)
+		self.load()
+
+	def _set_actions_enabled(self, enabled):
+		for button in (self.btn_comment, self.btn_state, self.btn_review, self.btn_merge):
+			if button:
+				button.Enable(enabled)
+
+	def _url(self):
+		kind = "pull" if self.is_pr else "issues"
+		return f"https://github.com/{self.full}/{kind}/{self.number}"
+
+	@property
+	def _api(self):
+		return f"/repos/{self.full}"
+
+	def load(self):
+		ui.message(_("Loading..."))
+
+		def work():
+			issue = gh("GET", f"{self._api}/issues/{self.number}")
+			if not issue.ok:
+				return issue
+			payload = {
+				"issue": issue.data,
+				"comments": gh_paged(f"{self._api}/issues/{self.number}/comments", max_items=200),
+				"pr": None, "files": None, "reviews": None, "inline": None,
+			}
+			if self.is_pr:
+				payload["pr"] = gh("GET", f"{self._api}/pulls/{self.number}")
+				payload["files"] = gh("GET", f"{self._api}/pulls/{self.number}/files", params={"per_page": 100})
+				payload["reviews"] = gh_paged(f"{self._api}/pulls/{self.number}/reviews", max_items=100)
+				payload["inline"] = gh_paged(f"{self._api}/pulls/{self.number}/comments", max_items=200)
+			return Result(200, payload, {})
+
+		def data_of(result, default):
+			return result.data if result is not None and result.ok else default
+
+		def done(res):
+			if not res.ok:
+				self.text.SetValue(_("Could not load.") + " " + res.message)
+				ui.message(res.message)
+				return
+			payload = res.data
+			self.issue = payload["issue"]
+			self.pr = data_of(payload["pr"], {})
+			self.text.SetValue(compose_conversation(
+				self.issue, self.pr, data_of(payload["comments"], []), data_of(payload["files"], None),
+				data_of(payload["reviews"], []), data_of(payload["inline"], []),
+			))
+			self.text.SetInsertionPoint(0)
+			self._update_buttons()
+			self.text.SetFocus()
+			ui.message(_("Loaded"))
+			self._mark_read()
+
+		self.run(work, done)
+
+	def _update_buttons(self):
+		merged = bool(self.pr.get("merged"))
+		closed = self.issue.get("state") == "closed"
+		self._set_actions_enabled(True)
+		self.btn_state.Enable(not merged)
+		if self.is_pr:
+			self.btn_state.SetLabel(_("Re&open Pull Request") if closed else _("Close Pull &Request"))
+		else:
+			self.btn_state.SetLabel(_("Re&open Issue") if closed else _("Close &Issue"))
+		if self.btn_merge:
+			self.btn_merge.Enable(bool(self.pr) and not closed and not merged)
+		if self.btn_conflicts:
+			conflicts = bool(self.pr) and self.pr.get("mergeable") is False and not closed and not merged
+			self.btn_conflicts.Show(conflicts)
+			self.Layout()
+		if self.btn_review:
+			self.btn_review.Enable(bool(self.pr) and not merged)
+		apply_access_keys(self)
+
+	def _mark_read(self):
+		if self.thread_id and not self._marked_read and get_pref("markReadOnView"):
+			self._marked_read = True
+			thread = self.thread_id
+			run_async(lambda: gh("PATCH", f"/notifications/threads/{thread}"))
+
+	def on_comment(self, event):
+		body = prompt_text(self, _("Add Comment"), _("Your &comment:"), multiline=True)
+		if not body or not body.strip():
+			return
+		ui.message(_("Posting comment..."))
+
+		def done(res):
+			if res.ok:
+				ui.message(_("Comment posted."))
+				self.load()
+			else:
+				ui.message(_("Could not post the comment.") + " " + res.message)
+
+		self.run(lambda: gh("POST", f"{self._api}/issues/{self.number}/comments", body={"body": body}), done)
+
+	def on_toggle_state(self, event):
+		closing = self.issue.get("state") == "open"
+		payload = {"state": "closed" if closing else "open"}
+		if closing and not self.is_pr:
+			reason = ask_choice(
+				self, _("Close Issue"), _("Why is this issue being closed?"),
+				[_("Completed"), _("Not planned")],
+			)
+			if reason is None:
+				return
+			payload["state_reason"] = ("completed", "not_planned")[reason]
+		else:
+			question = _("Do you want to close #{number}?") if closing else _("Do you want to reopen #{number}?")
+			if not confirm(
+				self, question.format(number=self.number), yes=_("Close") if closing else _("Reopen"), no=_("Cancel")):
+				return
+			if not closing and not self.is_pr:
+				payload["state_reason"] = "reopened"
+
+		def done(res):
+			if res.ok:
+				text = _("#{number} closed.") if closing else _("#{number} reopened.")
+				ui.message(text.format(number=self.number))
+				self.load()
+			else:
+				ui.message(_("Could not change the state.") + " " + res.message)
+
+		self.run(lambda: gh("PATCH", f"{self._api}/issues/{self.number}", body=payload), done)
+
+	def on_conflicts(self, event):
+		pass
+		resolve(self, self.pr["base"]["repo"]["full_name"], self.number, self.load)
+
+	def on_merge(self, event):
+		methods = [
+			(_("Merge commit"), "merge"), (_("Squash and merge"), "squash"), (_("Rebase and merge"), "rebase"),
+		]
+		index = ask_choice(
+			self, _("Merge Pull Request"), _("How should this pull request be merged?"), [m[0] for m in methods]
+		)
+		if index is None:
+			return
+		base = (self.pr.get("base") or {}).get("ref", "")
+		if not confirm(
+			self, _("Merge pull request #{number} into {base}? This cannot be undone.").format(
+				number=self.number, base=base
+			), _("Confirm Merge"), warning=True, default_no=True, yes=_("Merge Pull Request"),
+		):
+			return
+		ui.message(_("Merging..."))
+
+		def done(res):
+			if res.ok:
+				ui.message(_("Pull request merged."))
+				self.load()
+			else:
+				ui.message(_("Could not merge.") + " " + res.message)
+
+		body = {"merge_method": methods[index][1], "sha": (self.pr.get("head") or {}).get("sha")}
+		self.run(lambda: gh("PUT", f"{self._api}/pulls/{self.number}/merge", body=body), done)
+
+	def on_review(self, event):
+		kinds = [
+			(_("Comment only"), "COMMENT"), (_("Approve"), "APPROVE"), (_("Request changes"), "REQUEST_CHANGES"),
+		]
+		values = ask_form(
+			self, _("Submit Review"),
+			[(_("Review &comment (required unless you approve):"), "body", True, "")],
+			choices=[(_("Review &type:"), "kind", [k[0] for k in kinds], 0)],
+			ok_label=_("&Submit Review"),
+		)
+		if not values:
+			return
+		event_name = kinds[values["kind"]][1]
+		if event_name != "APPROVE" and not values["body"].strip():
+			ui.message(_("Write a comment for this kind of review."))
+			return
+		body = {"event": event_name, "body": values["body"]}
+		head = (self.pr.get("head") or {}).get("sha")
+		if head:
+			body["commit_id"] = head
+		ui.message(_("Submitting review..."))
+
+		def done(res):
+			if res.ok:
+				ui.message(_("Review submitted."))
+				self.load()
+			else:
+				ui.message(_("Could not submit the review.") + " " + res.message)
+
+		self.run(lambda: gh("POST", f"{self._api}/pulls/{self.number}/reviews", body=body), done)
+
+	def on_more(self, event):
+		locked = bool(self.issue.get("locked"))
+		self.popup_menu([
+			(_("Edit &Title and Description..."), self.on_edit),
+			(_("Edit &Labels..."), self.on_labels),
+			(_("Edit &Assignees..."), self.on_assignees),
+			(_("&Unlock Conversation") if locked else _("&Lock Conversation"), self.on_lock),
+			None,
+			(_("Copy Lin&k"), lambda: copy_to_clipboard(self._url(), _("Link copied."))),
+			(_("Open in &Browser"), lambda: open_url(self._url())),
+			(_("Re&fresh"), self.load),
+		])
+
+	def _patch(self, body, success):
+		def done(res):
+			if res.ok:
+				ui.message(success)
+				self.load()
+			else:
+				ui.message(_("That did not work.") + " " + res.message)
+
+		self.run(lambda: gh("PATCH", f"{self._api}/issues/{self.number}", body=body), done)
+
+	def on_edit(self):
+		values = ask_form(
+			self, _("Edit Title and Description"),
+			[
+				(_("&Title:"), "title", False, self.issue.get("title", ""), True),
+				(_("&Description:"), "body", True, self.issue.get("body") or ""),
+			],
+			ok_label=_("&Save"),
+		)
+		if values:
+			self._patch({"title": values["title"].strip(), "body": values["body"]}, _("Saved."))
+
+	def on_labels(self):
+		current = [lbl["name"] for lbl in self.issue.get("labels") or [] if isinstance(lbl, dict)]
+		ui.message(_("Loading labels..."))
+
+		def done(res):
+			if not res.ok:
+				ui.message(_("Could not load the labels.") + " " + res.message)
+				return
+			names = [lbl["name"] for lbl in res.data]
+			if not names:
+				ui.message(_("This repository has no labels yet."))
+				return
+			picked = ask_multi_choice(
+				self, _("Edit Labels"), _("Tick the labels this conversation should have:"), names,
+				[i for i, n in enumerate(names) if n in current],
+			)
+			if picked is None:
+				return
+			chosen = [names[i] for i in picked]
+
+			def saved(result):
+				if result.ok:
+					ui.message(_("Labels updated."))
+					self.load()
+				else:
+					ui.message(_("Could not update the labels.") + " " + result.message)
+
+			self.run(
+				lambda: gh("PUT", f"{self._api}/issues/{self.number}/labels", body={"labels": chosen}), saved
+			)
+
+		self.run(lambda: gh_paged(f"{self._api}/labels", max_items=500), done)
+
+	def on_assignees(self):
+		current = [a["login"] for a in self.issue.get("assignees") or []]
+		ui.message(_("Loading people..."))
+
+		def done(res):
+			if not res.ok:
+				ui.message(_("Could not load the people.") + " " + res.message)
+				return
+			names = [a["login"] for a in res.data]
+			if not names:
+				ui.message(_("Nobody can be assigned in this repository."))
+				return
+			picked = ask_multi_choice(
+				self, _("Edit Assignees"), _("Tick the people this should be assigned to:"), names,
+				[i for i, n in enumerate(names) if n in current],
+			)
+			if picked is not None:
+				self._patch({"assignees": [names[i] for i in picked]}, _("Assignees updated."))
+
+		self.run(lambda: gh_paged(f"{self._api}/assignees", max_items=500), done)
+
+	def on_lock(self):
+		locked = bool(self.issue.get("locked"))
+		if not confirm(
+				self, _("Unlock this conversation?") if locked else _("Lock this conversation?"),
+				yes=_("Unlock Conversation") if locked else _("Lock Conversation")):
+			return
+
+		def done(res):
+			if res.ok:
+				ui.message(_("Conversation unlocked.") if locked else _("Conversation locked."))
+				self.load()
+			else:
+				ui.message(_("That did not work.") + " " + res.message)
+
+		self.run(lambda: gh("DELETE" if locked else "PUT", f"{self._api}/issues/{self.number}/lock"), done)
+
+
+def show_conversation(parent, full, number, is_pr, thread_id=None):
+	show_modal(ConversationDialog(parent, full, number, is_pr, thread_id))
+
+
+STATES = ["open", "closed", "all"]
+
+
+def state_choices():
+	return [_("Open"), _("Closed"), _("All")]
+
+
+def issue_label(i):
+	labels = ", ".join(label["name"] for label in i.get("labels") or [] if isinstance(label, dict))
+	text = _("#{number}, {title}, {state}, by {author}, {comments} comments, updated {date}").format(
+		number=i["number"], title=i["title"], state=_("open") if i["state"] == "open" else _("closed"),
+		author=(i.get("user") or {}).get("login", _("unknown")), comments=i.get("comments", 0),
+		date=format_date(i.get("updated_at")),
+	)
+	return text + (_(", labels: {labels}").format(labels=labels) if labels else "")
+
+
+def pull_label(p):
+	state = _("merged") if p.get("merged_at") else (_("open") if p["state"] == "open" else _("closed"))
+	draft = _(", draft") if p.get("draft") else ""
+	return _("#{number}, {title}, {state}{draft}, by {author}, {head} into {base}, updated {date}").format(
+		number=p["number"], title=p["title"], state=state, draft=draft,
+		author=(p.get("user") or {}).get("login", _("unknown")),
+		head=(p.get("head") or {}).get("ref", "?"), base=(p.get("base") or {}).get("ref", "?"),
+		date=format_date(p.get("updated_at")),
+	)
+
+
+def search_label(i):
+	repo = re.sub(r"^.*/repos/", "", i.get("repository_url", ""))
+	kind = _("pull request") if "pull_request" in i else _("issue")
+	return _("{repo} #{number}, {title}, {kind}, {state}, updated {date}").format(
+		repo=repo, number=i["number"], title=i["title"], kind=kind, state=i["state"],
+		date=format_date(i.get("updated_at")),
+	)
+
+
+def show_issues(parent, full, can_write=False):
+	pager = FilteredPager(f"/repos/{full}/issues", lambda i: "pull_request" not in i)
+
+	def fetch(page, selections):
+		return pager.fetch(page, items_per_page(), key=tuple(selections), params={"state": STATES[selections[0]]})
+
+	fetch.sequential = True
+
+	def new_issue(dlg, _item):
+		pass
+		ui.message(_("Looking for issue templates..."))
+
+		def found(res):
+			templates, config = res if isinstance(res, tuple) else ([], {"blank": True, "links": []})
+			values = choose_issue_input(dlg, templates, config, web_repo=None if can_write else full)
+			if not values:
+				return
+
+			def done(result):
+				if not isinstance(result, Result) or not isinstance(result.data, tuple):
+					ui.message(_("Could not create the issue.") + " " + getattr(result, "message", ""))
+					return
+				res, text_files, attached, problems = result.data
+				if not res.ok or not isinstance(res.data, dict):
+					ui.message(_("Could not create the issue.") + " " + res.message)
+					return
+				text = _("Issue #{number} created.").format(number=res.data["number"])
+				if text_files:
+					text += " " + _("{count} text files were added to the description.").format(count=len(text_files))
+				if attached:
+					text += " " + _("{count} files were saved in the repository and linked in the issue.").format(count=attached)
+				if problems:
+					text += " " + _("Not attached: {names}").format(names="; ".join(problems[:5]))
+				ui.message(text)
+				dlg.reload()
+
+			if values.get("files"):
+				run_with_progress(
+					dlg, _("Creating Issue"), _("Creating the issue..."),
+					lambda post, cancel: create_issue_with_files(full, values, post, cancel), done,
+				)
+			else:
+				dlg.run(lambda: create_issue_with_files(full, values), done)
+
+		dlg.run(lambda: fetch_templates(full), found)
+
+	def view(dlg, issue):
+		show_conversation(dlg, full, issue["number"], False)
+		dlg.reload()
+
+	actions = [
+		(_("&View Issue"), view),
+		(_("&New Issue"), new_issue, False),
+		(_("Open in &Browser"), lambda d, i: open_url(i.get("html_url"))),
+	]
+	show_modal(PagedListDialog(
+		parent, _("Issues: {repo}").format(repo=full), fetch, issue_label, actions,
+		empty=lambda d: [_("No open issues."), _("No closed issues."), _("No issues.")][d.selections()[0]], choices=[(_("&State:"), state_choices())],
+	))
+
+
+def show_pulls(parent, full, ref="", default_branch="", can_write=False):
+	def fetch(page, selections):
+		return gh("GET", f"/repos/{full}/pulls", params={
+			"state": STATES[selections[0]], "per_page": items_per_page(), "page": page,
+		})
+
+	def view(dlg, pull):
+		show_conversation(dlg, full, pull["number"], True)
+		dlg.reload()
+
+	def new_pull(dlg, _item):
+		create_pull_request(dlg, full, ref, default_branch, dlg.reload)
+
+	actions = [
+		(_("&View Pull Request"), view),
+		(_("&New Pull Request"), new_pull, False),
+		(_("Open in &Browser"), lambda d, p: open_url(p.get("html_url"))),
+	]
+	show_modal(PagedListDialog(
+		parent, _("Pull Requests: {repo}").format(repo=full), fetch, pull_label, actions,
+		empty=lambda d: [_("No open pull requests."), _("No closed pull requests."), _("No pull requests.")][d.selections()[0]], choices=[(_("&State:"), state_choices())],
+	))
+
+
+def create_pull_request(parent, full, head_hint="", base_hint="", on_done=None):
+	ui.message(_("Loading branches..."))
+
+	def got(res):
+		if not res.ok or not res.data:
+			ui.message(_("Could not load branches.") + " " + res.message)
+			return
+		names = [b["name"] for b in res.data]
+		if len(names) < 2:
+			ui.message(_("A pull request needs at least two branches."))
+			return
+		head_default = names.index(head_hint) if head_hint in names else 0
+		if head_hint == base_hint:
+			others = [i for i, n in enumerate(names) if n != base_hint]
+			head_default = others[0] if others else 0
+		head = ask_choice(
+			parent, _("New Pull Request"), _("Choose the branch with your changes (the compare branch):"),
+			names, head_default,
+		)
+		if head is None:
+			return
+		base_default = names.index(base_hint) if base_hint in names else 0
+		base = ask_choice(
+			parent, _("New Pull Request"), _("Choose the branch to merge into (the base branch):"),
+			names, base_default,
+		)
+		if base is None:
+			return
+		if head == base:
+			ui.message(_("Choose two different branches."))
+			return
+		values = ask_form(
+			parent, _("New Pull Request: {head} into {base}").format(head=names[head], base=names[base]),
+			[
+				(_("&Title:"), "title", False, names[head].replace("-", " ").replace("_", " "), True),
+				(_("&Description:"), "body", True, ""),
+			],
+			checks=[(_("Open as a &draft"), "draft", False)],
+			ok_label=_("&Create Pull Request"),
+		)
+		if not values:
+			return
+		body = {
+			"title": values["title"].strip(), "body": values["body"], "head": names[head],
+			"base": names[base], "draft": values["draft"],
+		}
+		ui.message(_("Creating pull request..."))
+
+		def created(result):
+			if result.ok and isinstance(result.data, dict):
+				ui.message(_("Pull request #{number} created.").format(number=result.data["number"]))
+				if on_done:
+					on_done()
+			else:
+				ui.message(_("Could not create the pull request.") + " " + result.message)
+
+		run_async(lambda: gh("POST", f"/repos/{full}/pulls", body=body), created)
+
+	run_async(lambda: list_branches(full), got)
+
+
+def _merge_key(item, sort):
+	if sort == "comments":
+		return item.get("comments") or 0
+	if sort == "reactions":
+		return (item.get("reactions") or {}).get("total_count", 0)
+	return item.get("created_at" if sort == "created" else "updated_at") or ""
+
+
+def search_issues(query, page, per_page, sort="updated"):
+	params = {"per_page": per_page, "page": page, "order": "desc"}
+	if sort:
+		params["sort"] = sort
+	res = gh("GET", "/search/issues", params=dict(params, q=query))
+	if res.code == 422 and "is:issue" in str(res.data):
+		parts = [gh("GET", "/search/issues", params=dict(params, q=f"{query} {kind}")) for kind in ("is:issue", "is:pr")]
+		if all(p.ok and isinstance(p.data, dict) for p in parts):
+			merged = [i for p in parts for i in p.data.get("items", [])]
+			merged.sort(key=lambda i: _merge_key(i, sort), reverse=True)
+			more = any(p.has_next for p in parts)
+			return Result(200, merged, {"Link": '<merged>; rel="next"'} if more else {})
+		return next((p for p in parts if not p.ok), res)
+	if res.ok and isinstance(res.data, dict):
+		return Result(res.code, res.data.get("items", []), res.headers)
+	return res
+
+
+def search_results_dialog(parent, title, query, empty):
+
+	def fetch(page, selections):
+		return search_issues(query, page, items_per_page())
+
+	def view(dlg, item):
+		repo = re.sub(r"^.*/repos/", "", item.get("repository_url", ""))
+		show_conversation(dlg, repo, item["number"], "pull_request" in item)
+
+	actions = [
+		(_("&View"), view),
+		(_("Open in &Browser"), lambda d, i: open_url(i.get("html_url"))),
+	]
+	show_modal(PagedListDialog(parent, title, fetch, search_label, actions, empty=empty))
+
+
+def queries(login):
+	return [
+		(_("Assigned to me"), f"is:open assignee:{login} archived:false", _("Nothing is assigned to you.")),
+		(_("Pull requests waiting for my review"), f"is:open is:pr review-requested:{login} archived:false", _("No review requests.")),
+		(_("My open pull requests"), f"is:open is:pr author:{login} archived:false", _("You have no open pull requests.")),
+		(_("My open issues"), f"is:open is:issue author:{login} archived:false", _("You have no open issues.")),
+		(_("Mentioning me"), f"is:open mentions:{login} archived:false", _("Nobody has mentioned you in open items.")),
+		(_("Recently closed or merged by me"), f"is:closed author:{login} archived:false", _("Nothing found.")),
+	]
+
+
+def show_my_work(parent):
+	from .core import ask_choice
+	ui.message(_("Checking who you are..."))
+
+	def done(login):
+		if not login:
+			ui.message(_("Could not find your account.") + " " + (login_problem() or _("Check your token.")))
+			return
+		views = queries(login)
+		index = ask_choice(parent, _("My Work"), _("What do you want to see?"), [v[0] for v in views])
+		if index is not None:
+			title, query, empty = views[index]
+			search_results_dialog(parent, title, query, empty)
+
+	run_async(current_login, done)
+
+
+MAX_LOG_CHARS = 300000
+_CONCLUSIONS = {
+	"success": lambda: _("succeeded"), "failure": lambda: _("failed"), "cancelled": lambda: _("cancelled"),
+	"skipped": lambda: _("skipped"), "timed_out": lambda: _("timed out"), "neutral": lambda: _("neutral"),
+	"action_required": lambda: _("action required"), "stale": lambda: _("stale"),
+	"startup_failure": lambda: _("failed to start"),
+}
+_STATUSES = {
+	"queued": lambda: _("queued"), "in_progress": lambda: _("running"), "waiting": lambda: _("waiting"),
+	"pending": lambda: _("pending"), "requested": lambda: _("requested"),
+}
+
+
+def outcome(item):
+	conclusion = item.get("conclusion")
+	if conclusion:
+		return _CONCLUSIONS.get(conclusion, lambda: conclusion)()
+	status = item.get("status") or ""
+	return _STATUSES.get(status, lambda: status or _("unknown"))()
+
+
+def run_label(run):
+	title = run.get("display_title") or run.get("name") or _("Workflow run")
+	return _("{name}, {title}, {outcome}, branch {branch}, {event}, #{number}, {date}").format(
+		name=run.get("name", ""), title=title, outcome=outcome(run), branch=run.get("head_branch") or "?",
+		event=(run.get("event") or "").replace("_", " "), number=run.get("run_number", ""),
+		date=format_datetime(run.get("created_at")),
+	)
+
+
+def run_text(run, jobs):
+	lines = [
+		f"{run.get('name', '')}: {run.get('display_title', '')}",
+		_("Result: {outcome}").format(outcome=outcome(run)),
+		_("Branch: {branch}. Triggered by {event} from {actor}.").format(
+			branch=run.get("head_branch") or "?", event=(run.get("event") or "").replace("_", " "),
+			actor=(run.get("actor") or {}).get("login", _("unknown")),
+		),
+		_("Commit: {sha}").format(sha=(run.get("head_sha") or "")[:7]),
+		_("Started: {date}. Attempt {attempt}.").format(
+			date=format_datetime(run.get("run_started_at") or run.get("created_at")), attempt=run.get("run_attempt", 1)
+		),
+		"", _("Jobs:"),
+	]
+	if not jobs:
+		lines.append(_("No jobs have started yet."))
+	for job in jobs:
+		lines.append(f"- {job.get('name')}: {outcome(job)}")
+		for step in job.get("steps") or []:
+			lines.append("    " + _("Step {number}: {name}, {outcome}").format(
+				number=step.get("number"), name=step.get("name"), outcome=outcome(step)
+			))
+	return "\n".join(lines)
+
+
+def extract_log(data):
+	try:
+		with zipfile.ZipFile(io.BytesIO(data)) as archive:
+			names = sorted(n for n in archive.namelist() if n.endswith(".txt"))
+			parts = []
+			for name in names:
+				text = archive.read(name).decode("utf-8", "replace")
+				parts.append(f"===== {name} =====\n{text}")
+		return "\n".join(parts)
+	except (zipfile.BadZipFile, OSError):
+		return ""
+
+
+def show_run(parent, full, run_id, can_write=False):
+	ui.message(_("Loading workflow run..."))
+
+	def work():
+		run = gh("GET", f"/repos/{full}/actions/runs/{run_id}")
+		if not run.ok:
+			return run
+		jobs = gh_paged(f"/repos/{full}/actions/runs/{run_id}/jobs", unwrap="jobs", max_items=100)
+		return Result(200, (run.data, jobs.data if jobs.ok else []), {})
+
+	def done(res):
+		if not res.ok:
+			ui.message(_("Could not load the run.") + " " + res.message)
+			return
+		run, jobs = res.data
+
+		def show_log(dialog):
+			ui.message(_("Loading log..."))
+
+			def got(result):
+				if not result.ok:
+					message = _("The log is not available. It may have expired or the run is still going.")
+					ui.message(message if result.code in (404, 410) else result.message)
+					return
+				text = extract_log(result.data)
+				if not text:
+					ui.message(_("The log is empty."))
+					return
+				show_modal(TextViewDialog(
+					dialog, _("Log: {name}").format(name=run.get("name", "")),
+					tail(text, MAX_LOG_CHARS, _("[Log shortened. Showing the end.]") + "\n"),
+					label=_("&Log (the end comes last):"), wrap=False,
+				))
+
+			run_async(lambda: gh("GET", f"/repos/{full}/actions/runs/{run_id}/logs", binary=True, timeout=120), got)
+
+		def rerun(dialog, failed_only):
+			if not confirm(dialog, _("Run this workflow again?"), yes=_("Run Again")):
+				return
+			path = "rerun-failed-jobs" if failed_only else "rerun"
+
+			def got(result):
+				ui.message(_("The run was queued again.") if result.ok else _("Could not re-run.") + " " + result.message)
+
+			run_async(lambda: gh("POST", f"/repos/{full}/actions/runs/{run_id}/{path}"), got)
+
+		def cancel(dialog):
+			if not confirm(
+					dialog, _("Cancel this run?"), warning=True, default_no=True, yes=_("Cancel Run"), no=_("Keep Running")):
+				return
+
+			def got(result):
+				ui.message(_("Cancel requested.") if result.ok else _("Could not cancel.") + " " + result.message)
+
+			run_async(lambda: gh("POST", f"/repos/{full}/actions/runs/{run_id}/cancel"), got)
+
+		buttons = [(_("Show &Log"), show_log)]
+		if can_write:
+			buttons += [
+				(_("Re-run &All Jobs"), lambda d: rerun(d, False)),
+				(_("Re-run &Failed Jobs"), lambda d: rerun(d, True)),
+				(_("&Cancel Run"), cancel),
+			]
+		buttons += [
+			(_("Copy Lin&k"), lambda d: copy_to_clipboard(run.get("html_url", ""), _("Link copied."))),
+			(_("Open in &Browser"), lambda d: open_url(run.get("html_url"))),
+		]
+		show_modal(TextViewDialog(
+			parent, _("Workflow run #{number}").format(number=run.get("run_number", "")), run_text(run, jobs),
+			buttons=buttons, label=_("Run &details:"),
+		))
+
+	run_async(work, done)
+
+
+def show_runs(parent, full, ref="", can_write=False):
+	scopes = [_("All branches"), _("Current branch: {branch}").format(branch=ref or _("default"))]
+	statuses = ["", "success", "failure", "in_progress"]
+
+	def fetch(page, selections):
+		params = {"per_page": items_per_page(), "page": page}
+		if selections[0] == 1 and ref:
+			params["branch"] = ref
+		if statuses[selections[1]]:
+			params["status"] = statuses[selections[1]]
+		res = gh("GET", f"/repos/{full}/actions/runs", params=params)
+		if res.ok and isinstance(res.data, dict):
+			return Result(res.code, res.data.get("workflow_runs", []), res.headers)
+		return res
+
+	actions = [
+		(_("&View Run"), lambda d, r: show_run(d, full, r["id"], can_write)),
+		(_("Open in &Browser"), lambda d, r: open_url(r.get("html_url"))),
+	]
+	show_modal(PagedListDialog(
+		parent, _("Actions: {repo}").format(repo=full), fetch, run_label, actions,
+		empty=_("No workflow runs found. This repository may not use GitHub Actions."),
+		choices=[
+			(_("&Show:"), scopes),
+			(_("S&tatus:"), [_("Any"), _("Succeeded"), _("Failed"), _("Running")]),
+		],
+	))
+
+
+class YamlError(ValueError):
+	pass
+
+
+_BLOCK_HEADER = re.compile(r"^([|>])([+-]?)(\d?)([+-]?)$")
+_INT = re.compile(r"^[-+]?\d+$")
+_FLOAT = re.compile(r"^[-+]?(\d+\.\d*|\.\d+)([eE][-+]?\d+)?$")
+
+
+def _strip_comment(text):
+	quote = None
+	for index, char in enumerate(text):
+		if quote:
+			if char == quote:
+				quote = None
+		elif char in "'\"" and (index == 0 or text[index - 1] in " \t[{,:-"):
+			quote = char
+		elif char == "#" and (index == 0 or text[index - 1] in " \t"):
+			return text[:index].rstrip()
+	return text.rstrip()
+
+
+def _unquote(text):
+	if text[0] == "'":
+		if len(text) < 2 or text[-1] != "'":
+			raise YamlError("unterminated quote")
+		return text[1:-1].replace("''", "'")
+	if len(text) < 2 or text[-1] != '"':
+		raise YamlError("unterminated quote")
+	try:
+		return json.loads(text)
+	except ValueError:
+		return text[1:-1].replace('\\"', '"').replace("\\n", "\n").replace("\\t", "\t").replace("\\\\", "\\")
+
+
+def _plain(text):
+	if text in ("", "~") or text.lower() == "null":
+		return None
+	low = text.lower()
+	if low == "true":
+		return True
+	if low == "false":
+		return False
+	if _INT.match(text):
+		return int(text)
+	if _FLOAT.match(text):
+		return float(text)
+	return text
+
+
+def _flow(text, pos=0):
+	length = len(text)
+	while pos < length and text[pos] in " \t":
+		pos += 1
+	if pos >= length:
+		return None, pos
+	char = text[pos]
+	if char == "[":
+		items, pos = [], pos + 1
+		while True:
+			while pos < length and text[pos] in " \t,":
+				pos += 1
+			if pos >= length:
+				raise YamlError("unterminated [")
+			if text[pos] == "]":
+				return items, pos + 1
+			value, pos = _flow(text, pos)
+			items.append(value)
+	if char == "{":
+		result, pos = {}, pos + 1
+		while True:
+			while pos < length and text[pos] in " \t,":
+				pos += 1
+			if pos >= length:
+				raise YamlError("unterminated {")
+			if text[pos] == "}":
+				return result, pos + 1
+			key, pos = _flow_scalar(text, pos, ":}")
+			while pos < length and text[pos] in " \t":
+				pos += 1
+			value = None
+			if pos < length and text[pos] == ":":
+				value, pos = _flow(text, pos + 1)
+			result[str(key)] = value
+	return _flow_scalar(text, pos, ",]}")
+
+
+def _flow_scalar(text, pos, stops):
+	length = len(text)
+	if pos < length and text[pos] in "'\"":
+		quote, end = text[pos], pos + 1
+		while end < length:
+			if text[end] == "\\" and quote == '"':
+				end += 2
+				continue
+			if text[end] == quote:
+				if quote == "'" and end + 1 < length and text[end + 1] == "'":
+					end += 2
+					continue
+				break
+			end += 1
+		return _unquote(text[pos:end + 1]), end + 1
+	end = pos
+	while end < length and text[end] not in stops:
+		end += 1
+	return _plain(text[pos:end].strip()), end
+
+
+def _split_key(content):
+	if not content or content[0] in "[{":
+		return None
+	if content[0] in "'\"":
+		quote, end = content[0], 1
+		while end < len(content) and content[end] != quote:
+			end += 2 if content[end] == "\\" and quote == '"' else 1
+		rest = content[end + 1:].lstrip()
+		if end >= len(content) or not rest.startswith(":"):
+			return None
+		return _unquote(content[:end + 1]), rest[1:].strip()
+	match = re.match(r"^(.*?[^\s]):(?:\s+(.*))?$", content)
+	if not match or content.startswith("- "):
+		return None
+	return match.group(1).strip(), (match.group(2) or "").strip()
+
+
+class _Reader:
+	def __init__(self, text):
+		text = text.lstrip("﻿").replace("\r\n", "\n").replace("\r", "\n")
+		self.lines = text.split("\n")
+		self.i = 0
+
+	def peek(self):
+		j = self.i
+		while j < len(self.lines):
+			raw = self.lines[j]
+			content = _strip_comment(raw.strip())
+			if not content or (raw[:3] in ("---", "...") and raw.strip() in ("---", "...")):
+				j += 1
+				continue
+			if content.startswith("%"):
+				j += 1
+				continue
+			indent = len(raw) - len(raw.lstrip(" "))
+			self.i = j
+			return j, indent, content
+		self.i = len(self.lines)
+		return None
+
+	def node(self, minimum):
+		item = self.peek()
+		if item is None or item[1] < minimum:
+			return None
+		_j, indent, content = item
+		if content == "-" or content.startswith("- "):
+			return self.sequence(indent)
+		if _split_key(content):
+			return self.mapping(indent)
+		self.i += 1
+		return self.inline(content)
+
+	def inline(self, text):
+		if text[0] in "[{":
+			value, pos = _flow(text)
+			if text[pos:].strip():
+				raise YamlError("unexpected text after flow value")
+			return value
+		if text[0] in "'\"":
+			return _unquote(text)
+		return _plain(text)
+
+	def block_scalar(self, header, parent_indent):
+		match = _BLOCK_HEADER.match(header)
+		style, chomp = match.group(1), (match.group(2) or match.group(4))
+		lines = []
+		block_indent = None
+		while self.i < len(self.lines):
+			raw = self.lines[self.i]
+			if raw.strip() == "":
+				lines.append("")
+				self.i += 1
+				continue
+			indent = len(raw) - len(raw.lstrip(" "))
+			if block_indent is None:
+				if indent <= parent_indent:
+					break
+				block_indent = indent
+			if indent < block_indent:
+				break
+			lines.append(raw[block_indent:])
+			self.i += 1
+		trailing = 0
+		while lines and lines[-1] == "":
+			lines.pop()
+			trailing += 1
+		if style == "|":
+			text = "\n".join(lines)
+		else:
+			text, previous_blank = "", False
+			for number, line in enumerate(lines):
+				if number == 0:
+					text = line
+				elif line == "":
+					text += "\n"
+					previous_blank = True
+				else:
+					text += ("" if previous_blank else " ") + line
+					previous_blank = False
+		if not lines:
+			return ""
+		if chomp == "-":
+			return text
+		if chomp == "+":
+			return text + "\n" * (trailing + 1)
+		return text + "\n"
+
+	def value(self, rest, indent):
+		if rest == "":
+			item = self.peek()
+			if item is None:
+				return None
+			_j, next_indent, content = item
+			if next_indent > indent:
+				return self.node(next_indent)
+			if next_indent == indent and (content == "-" or content.startswith("- ")):
+				return self.sequence(indent)
+			return None
+		if _BLOCK_HEADER.match(rest):
+			return self.block_scalar(rest, indent)
+		value = self.inline(rest)
+		if isinstance(value, str) and rest[0] not in "'\"[{":
+			while self.i < len(self.lines):
+				raw = self.lines[self.i]
+				content = _strip_comment(raw.strip())
+				if not content or len(raw) - len(raw.lstrip(" ")) <= indent:
+					break
+				value += " " + content
+				self.i += 1
+		return value
+
+	def mapping(self, indent):
+		result = {}
+		while True:
+			item = self.peek()
+			if item is None:
+				break
+			_j, current, content = item
+			if current != indent:
+				if current > indent:
+					raise YamlError("bad indentation")
+				break
+			parts = _split_key(content)
+			if not parts:
+				break
+			self.i += 1
+			result[str(parts[0])] = self.value(parts[1], indent)
+		return result
+
+	def sequence(self, indent):
+		items = []
+		while True:
+			item = self.peek()
+			if item is None:
+				break
+			j, current, content = item
+			if current != indent or not (content == "-" or content.startswith("- ")):
+				if current > indent:
+					raise YamlError("bad indentation")
+				break
+			after = content[1:].lstrip()
+			offset = len(content) - len(after)
+			if after and _split_key(after) and not _BLOCK_HEADER.match(after):
+				raw = self.lines[j]
+				self.lines[j] = " " * (indent + offset) + raw.strip()[offset:].lstrip()
+				items.append(self.mapping(indent + offset))
+				continue
+			self.i += 1
+			items.append(self.value(after, indent))
+		return items
+
+
+def load_yaml(text):
+	try:
+		return _Reader(text).node(0)
+	except YamlError:
+		raise
+	except Exception as e:
+		raise YamlError(str(e))
+
+
+TEMPLATE_DIRS = (".github/ISSUE_TEMPLATE", "ISSUE_TEMPLATE", "docs/ISSUE_TEMPLATE")
+SINGLE_FILES = (".github/ISSUE_TEMPLATE.md", "ISSUE_TEMPLATE.md", "docs/ISSUE_TEMPLATE.md", ".github/issue_template.md")
+TEMPLATE_EXTENSIONS = (".md", ".markdown", ".yml", ".yaml")
+NO_RESPONSE = "_No response_"
+
+
+def _text(value):
+	return "" if value is None else str(value)
+
+
+def _as_list(value):
+	if isinstance(value, (list, tuple)):
+		return [_text(v).strip() for v in value if _text(v).strip()]
+	return split_names(_text(value))
+
+
+def _front_matter_fallback(block):
+	data = {}
+	for line in block.splitlines():
+		match = re.match(r"^([A-Za-z_]+):\s*(.*)$", line)
+		if match:
+			value = match.group(2).strip()
+			if len(value) >= 2 and value[0] == value[-1] and value[0] in "'\"":
+				value = value[1:-1]
+			data[match.group(1).lower()] = value
+	return data
+
+
+def parse_markdown_template(filename, content):
+	content = content.lstrip("﻿").replace("\r\n", "\n")
+	data, body = {}, content
+	match = re.match(r"^---[ \t]*\n(.*?)\n---[ \t]*(?:\n|$)(.*)$", content, re.S)
+	if match:
+		block, body = match.group(1), match.group(2)
+		try:
+			loaded = load_yaml(block)
+			data = loaded if isinstance(loaded, dict) else {}
+		except Exception:
+			data = _front_matter_fallback(block)
+	name = _text(data.get("name")).strip() or re.sub(r"\.\w+$", "", filename).replace("_", " ").replace("-", " ")
+	return {
+		"kind": "markdown", "file": filename, "name": name, "about": _text(data.get("about") or data.get("description")).strip(),
+		"title": _text(data.get("title")), "labels": _as_list(data.get("labels")),
+		"assignees": _as_list(data.get("assignees")), "body": body.strip("\n"), "fields": [],
+	}
+
+
+def parse_form_template(filename, content):
+	data = load_yaml(content.lstrip("﻿"))
+	if not isinstance(data, dict) or not isinstance(data.get("body"), list):
+		return None
+	name = _text(data.get("name")).strip() or re.sub(r"\.\w+$", "", filename).replace("_", " ").replace("-", " ")
+	fields = [item for item in data["body"] if isinstance(item, dict) and item.get("type") in (
+		"markdown", "input", "textarea", "dropdown", "checkboxes")]
+	return {
+		"kind": "form", "file": filename, "name": name, "about": _text(data.get("description")).strip(),
+		"title": _text(data.get("title")), "labels": _as_list(data.get("labels")),
+		"assignees": _as_list(data.get("assignees")), "body": "", "fields": fields,
+	}
+
+
+def parse_template(filename, content):
+	try:
+		if filename.lower().endswith((".yml", ".yaml")):
+			return parse_form_template(filename, content)
+		return parse_markdown_template(filename, content)
+	except Exception:
+		log.debugWarning("GitHub for NVDA: could not read issue template %s", filename, exc_info=True)
+		return None
+
+
+def _fetch_text(url):
+	res = gh("GET", url, accept="application/vnd.github.raw+json", binary=True)
+	if res.ok and isinstance(res.data, (bytes, bytearray)):
+		return bytes(res.data).decode("utf-8", errors="replace")
+	return None
+
+
+def fetch_templates(full):
+	templates, config = [], {"blank": True, "links": []}
+	entries = []
+	for candidate in TEMPLATE_DIRS:
+		res = gh("GET", f"/repos/{full}/contents/{q(candidate, '/')}")
+		if res.ok and isinstance(res.data, list):
+			entries = res.data
+			break
+	for entry in sorted(entries, key=lambda e: e.get("name", "").lower()):
+		name = entry.get("name", "")
+		lowered = name.lower()
+		if entry.get("type") != "file":
+			continue
+		if lowered in ("config.yml", "config.yaml"):
+			text = _fetch_text(entry.get("url"))
+			try:
+				data = load_yaml(text or "") or {}
+			except Exception:
+				data = {}
+			if isinstance(data, dict):
+				config["blank"] = data.get("blank_issues_enabled", True) is not False
+				for link in data.get("contact_links") or []:
+					if isinstance(link, dict) and link.get("url"):
+						config["links"].append((_text(link.get("name")) or _text(link["url"]), _text(link["url"]), _text(link.get("about"))))
+			continue
+		if not lowered.endswith(TEMPLATE_EXTENSIONS):
+			continue
+		text = _fetch_text(entry.get("url"))
+		template = parse_template(name, text) if text is not None else None
+		if template:
+			templates.append(template)
+	if not entries:
+		for candidate in SINGLE_FILES:
+			text = _fetch_text(f"/repos/{full}/contents/{q(candidate, '/')}")
+			if text is not None:
+				template = parse_template(candidate.rsplit("/", 1)[-1], text)
+				if template:
+					templates.append(template)
+				break
+	return templates, config
+
+
+ISSUE_FILE_MAX_BYTES = 25 * 1024 * 1024
+INLINE_TEXT_MAX_BYTES = 40 * 1024
+ISSUE_BODY_LIMIT = 60000
+ATTACHMENT_FOLDER = "issue-attachments"
+IMAGE_EXTENSIONS = (".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp")
+
+
+def issue_files_controls(wrap_label=0, relayout=True):
+	return make_add_files_controls(
+		_("Files to attach to the issue (small text files go into the description, other files are saved in the "
+		  "issue-attachments folder of the repository):"),
+		_("Choose files to attach to the issue"),
+		_("{name} is larger than 25 MB, so GitHub does not accept it in an issue."),
+		ISSUE_FILE_MAX_BYTES, wrap_label=wrap_label, relayout=relayout,
+	)
+
+
+def _inline_text(path):
+	try:
+		if os.path.getsize(path) > INLINE_TEXT_MAX_BYTES:
+			return None
+		with open(path, "rb") as handle:
+			raw = handle.read()
+		if b"\x00" in raw:
+			return None
+		return raw.decode("utf-8-sig").replace("\r\n", "\n")
+	except (OSError, UnicodeDecodeError):
+		return None
+
+
+def _fenced(text):
+	longest = max((len(run) for run in re.findall(r"`+", text)), default=0)
+	fence = "`" * max(3, longest + 1)
+	return f"{fence}\n{text.rstrip(chr(10))}\n{fence}"
+
+
+def _remote_name(name, used):
+	name = re.sub(r'[\x00-\x1f\\/:*?"<>|]', "_", name).strip(" .") or "file"
+	base, extension = os.path.splitext(name)
+	candidate, number = name, 2
+	while candidate.lower() in used:
+		candidate = f"{base} ({number}){extension}"
+		number += 1
+	used.add(candidate.lower())
+	return candidate
+
+
+def create_issue_with_files(full, values, post=None, cancel=None):
+	body_text = (values.get("body") or "").rstrip()
+	inline_names, uploads, problems, sections = [], [], [], []
+	used = len(body_text)
+	for path in values.get("files") or []:
+		name = os.path.basename(path)
+		try:
+			size = os.path.getsize(path)
+		except OSError as e:
+			problems.append(f"{name} ({e.strerror or e})")
+			continue
+		if size > ISSUE_FILE_MAX_BYTES:
+			problems.append(f"{name} ({_('larger than 25 MB')})")
+			continue
+		text = _inline_text(path)
+		if text is not None:
+			block = f"<details><summary>{html.escape(name)}</summary>\n\n{_fenced(text)}\n\n</details>"
+			if used + len(block) + 2 <= ISSUE_BODY_LIMIT:
+				sections.append(block)
+				used += len(block) + 2
+				inline_names.append(name)
+				continue
+		uploads.append(path)
+	full_body = "\n\n".join([part for part in [body_text] + sections if part])
+	payload = {"title": values["title"], "body": full_body}
+	if values.get("labels"):
+		payload["labels"] = values["labels"]
+	if values.get("assignees"):
+		payload["assignees"] = values["assignees"]
+	res = gh("POST", f"/repos/{full}/issues", body=payload)
+	if not res.ok or not isinstance(res.data, dict) or not uploads:
+		return Result(res.code, (res, inline_names, 0, problems), res.headers)
+	number = res.data.get("number")
+	repo = gh("GET", f"/repos/{full}")
+	if repo.ok and isinstance(repo.data, dict):
+		if not permissions(repo.data)[0]:
+			reason = _("you need write access to this repository to save files that are not small text files")
+			problems.extend(f"{os.path.basename(path)} ({reason})" for path in uploads)
+			return Result(res.code, (res, inline_names, 0, problems), res.headers)
+		branch = repo.data.get("default_branch") or None
+	else:
+		branch = None
+	links, used_names = [], set()
+	for position, path in enumerate(uploads, 1):
+		name = os.path.basename(path)
+		if cancel is not None and cancel.is_set():
+			problems.append(_("Upload cancelled before {name}").format(name=name))
+			break
+		if post:
+			post(int((position - 1) / len(uploads) * 90) + 5,
+				_("Uploading {number} of {total}: {name}").format(number=position, total=len(uploads), name=name))
+		remote = _remote_name(name, used_names)
+		try:
+			with open(path, "rb") as handle:
+				data = handle.read()
+		except OSError as e:
+			problems.append(f"{name} ({e.strerror or e})")
+			continue
+		saved = commit_file(full, f"{ATTACHMENT_FOLDER}/{number}/{remote}", branch, f"Attach {remote} to issue #{number}", data)
+		url = ((saved.data or {}).get("content") or {}).get("html_url") if saved.ok and isinstance(saved.data, dict) else None
+		if not url:
+			problems.append(f"{name} ({saved.message if not saved.ok else _('GitHub gave no link')})")
+			continue
+		shown = name.replace("[", "(").replace("]", ")")
+		links.append(f"- ![{shown}]({url}?raw=true)" if name.lower().endswith(IMAGE_EXTENSIONS) else f"- [{shown}]({url})")
+	attached = len(links)
+	if links:
+		if post:
+			post(97, _("Adding the links to the issue..."))
+		extended = full_body + ("\n\n" if full_body else "") + "### " + _("Attachments") + "\n\n" + "\n".join(links)
+		patched = gh("PATCH", f"/repos/{full}/issues/{number}", body={"body": extended})
+		if not patched.ok:
+			problems.append(_("The files were saved in the repository but the links could not be added to the issue: {reason}").format(reason=patched.message))
+	return Result(res.code, (res, inline_names, attached, problems), res.headers)
+
+
+def _attr(item, key):
+	attributes = item.get("attributes")
+	return attributes.get(key) if isinstance(attributes, dict) else None
+
+
+def _required(item):
+	validations = item.get("validations")
+	return isinstance(validations, dict) and validations.get("required") is True
+
+
+class IssueFormDialog(AccessibleDialog):
+
+	def __init__(self, parent, template):
+		super().__init__(parent, _("New Issue: {name}").format(name=template["name"]), (680, 620))
+		self.template = template
+		self.result = None
+		self.files = []
+		self._rows = []
+		sizer = wx.BoxSizer(wx.VERTICAL)
+		scroller = wx.ScrolledWindow(self, style=wx.VSCROLL)
+		scroller.SetScrollRate(0, 20)
+		inner = wx.BoxSizer(wx.VERTICAL)
+		self._scroller = scroller
+
+		notes = "\n\n".join(
+			_text(_attr(i, "value")).strip() for i in template["fields"] if i.get("type") == "markdown" and _text(_attr(i, "value")).strip()
+		)
+		if template["about"] and template["about"] not in notes:
+			notes = (template["about"] + "\n\n" + notes).strip()
+		if notes:
+			inner.Add(wx.StaticText(scroller, label=_("Template &instructions:")), 0, wx.ALL, PAD)
+			box = wx.TextCtrl(scroller, value=notes, style=wx.TE_MULTILINE | wx.TE_READONLY | wx.TE_BESTWRAP, size=(600, 110))
+			inner.Add(box, 0, wx.EXPAND | wx.ALL, PAD)
+		inner.Add(wx.StaticText(scroller, label=_("&Title:") + " " + _("(required)")), 0, wx.ALL, PAD)
+		self.title = wx.TextCtrl(scroller, value=template["title"])
+		inner.Add(self.title, 0, wx.EXPAND | wx.ALL, PAD)
+		first = self.title
+
+		for item in template["fields"]:
+			kind = item.get("type")
+			if kind == "markdown":
+				continue
+			label = _text(_attr(item, "label")).strip() or _text(item.get("id")) or kind
+			description = _text(_attr(item, "description")).strip()
+			shown = escape_label(label) + (" " + _("(required)") if _required(item) else "")
+			if description:
+				shown += ". " + escape_label(description)
+			inner.Add(make_label(scroller, shown, wrap=600), 0, wx.LEFT | wx.TOP, PAD)
+			if kind == "input":
+				control = wx.TextCtrl(scroller, value=_text(_attr(item, "value")))
+				control.SetHint(_text(_attr(item, "placeholder")))
+				inner.Add(control, 0, wx.EXPAND | wx.ALL, PAD)
+				self._rows.append((item, control))
+			elif kind == "textarea":
+				control = wx.TextCtrl(
+					scroller, value=_text(_attr(item, "value")), style=wx.TE_MULTILINE | wx.TE_BESTWRAP, size=(600, 140),
+				)
+				control.SetHint(_text(_attr(item, "placeholder")))
+				inner.Add(control, 0, wx.EXPAND | wx.ALL, PAD)
+				self._rows.append((item, control))
+			elif kind == "dropdown":
+				options = [_text(o) for o in (_attr(item, "options") or [])]
+				multiple = _attr(item, "multiple") is True
+				if multiple:
+					controls = []
+					for option in options:
+						box = wx.CheckBox(scroller, label=escape_label(option))
+						inner.Add(box, 0, wx.ALL, PAD)
+						controls.append(box)
+					self._rows.append((item, controls))
+				else:
+					choices = options if _required(item) else [_("None")] + options
+					control = wx.Choice(scroller, choices=choices)
+					default = _attr(item, "default")
+					has_default = isinstance(default, int) and not isinstance(default, bool) and 0 <= default < len(options)
+					if choices:
+						control.SetSelection(default + (0 if _required(item) else 1) if has_default else 0)
+					inner.Add(control, 0, wx.ALL, PAD)
+					self._rows.append((item, control))
+			else:
+				controls = []
+				for option in _attr(item, "options") or []:
+					if not isinstance(option, dict):
+						continue
+					text = _text(option.get("label")).strip()
+					if option.get("required") is True:
+						text += " " + _("(required)")
+					box = wx.CheckBox(scroller, label=escape_label(text))
+					inner.Add(box, 0, wx.ALL, PAD)
+					controls.append((option, box))
+				self._rows.append((item, controls))
+		scroller.SetSizer(inner)
+		sizer.Add(scroller, 1, wx.EXPAND)
+		issue_files_controls(wrap_label=620, relayout=False)(self, sizer)
+		row = wx.BoxSizer(wx.HORIZONTAL)
+		ok = wx.Button(self, wx.ID_OK, _("&Create Issue"))
+		ok.SetDefault()
+		ok.Bind(wx.EVT_BUTTON, self._on_ok)
+		row.Add(ok, 0, wx.ALL, PAD)
+		row.Add(wx.Button(self, wx.ID_CANCEL, _("Cance&l")), 0, wx.ALL, PAD)
+		sizer.Add(row, 0, wx.ALIGN_RIGHT)
+		self.Bind(wx.EVT_CHAR_HOOK, self._on_char_hook)
+		self.SetSizer(sizer)
+		self.Centre()
+		first.SetFocus()
+
+	def _on_char_hook(self, event):
+		if event.ControlDown() and event.GetKeyCode() in (wx.WXK_RETURN, wx.WXK_NUMPAD_ENTER):
+			self._on_ok(None)
+		else:
+			event.Skip()
+
+	def _complain(self, message, control):
+		ui.message(message)
+		try:
+			control.SetFocus()
+		except Exception:
+			pass
+
+	def _on_ok(self, event):
+		title = self.title.GetValue().strip()
+		if not title:
+			self._complain(_("Title is required."), self.title)
+			return
+		parts = []
+		for item, control in self._rows:
+			kind = item.get("type")
+			label = _text(_attr(item, "label")).strip() or _text(item.get("id")) or kind
+			required = _required(item)
+			if kind in ("input", "textarea"):
+				value = control.GetValue().strip()
+				if required and not value:
+					self._complain(_("{field} is required.").format(field=label), control)
+					return
+				if value and kind == "textarea" and _text(_attr(item, "render")).strip():
+					value = "```" + _text(_attr(item, "render")).strip() + "\n" + value + "\n```"
+				text = value or NO_RESPONSE
+			elif kind == "dropdown":
+				if isinstance(control, list):
+					chosen = [c.GetLabel().replace("&&", "&") for c in control if c.GetValue()]
+					if required and not chosen:
+						self._complain(_("{field} is required.").format(field=label), control[0] if control else self)
+						return
+					text = ", ".join(chosen) or NO_RESPONSE
+				else:
+					selection = control.GetStringSelection()
+					if selection == _("None") and not required:
+						selection = ""
+					if required and not selection:
+						self._complain(_("{field} is required.").format(field=label), control)
+						return
+					text = selection or NO_RESPONSE
+			else:
+				lines = []
+				for option, box in control:
+					if option.get("required") is True and not box.GetValue():
+						self._complain(_("You must tick: {name}").format(name=_text(option.get("label")).strip()), box)
+						return
+					lines.append(f"- [{'x' if box.GetValue() else ' '}] {_text(option.get('label')).strip()}")
+				text = "\n".join(lines)
+			parts.append(f"### {label}\n\n{text}")
+		self.result = {
+			"title": title, "body": "\n\n".join(parts), "labels": self.template["labels"],
+			"assignees": self.template["assignees"], "files": list(self.files),
+		}
+		self.EndModal(wx.ID_OK)
+
+
+def _template_choice_label(template):
+	if template["about"]:
+		return _("{name}: {about}").format(name=template["name"], about=template["about"])
+	return template["name"]
+
+
+def choose_issue_input(parent, templates, config, web_repo=None):
+	from .core import open_url
+	entries = [("template", t) for t in templates]
+	if config["blank"] or not (templates or config["links"]):
+		entries.append(("blank", None))
+	for name, url, about in config["links"]:
+		entries.append(("link", (name, url, about)))
+	labels = []
+	for kind, data in entries:
+		if kind == "template":
+			labels.append(_template_choice_label(data))
+		elif kind == "blank":
+			labels.append(_("Open a blank issue"))
+		else:
+			labels.append(_("{name}{about} (opens in your browser)").format(
+				name=data[0], about=(": " + data[2]) if data[2] else ""))
+	index = 0
+	if len(entries) > 1 or entries[0][0] == "link":
+		index = ask_choice(parent, _("Choose an Issue Template"), _("Choose a template for the new issue:"), labels)
+		if index is None:
+			return None
+	kind, data = entries[index]
+	if kind == "link":
+		open_url(data[1])
+		return None
+	if kind == "template" and web_repo and data["labels"]:
+		if confirm(
+			parent,
+			_("This template adds the label {labels}. You do not have write access to this repository, so the label "
+			"is only added if you use the form on GitHub. Open that form in your browser?").format(
+				labels=", ".join(data["labels"])),
+			_("Label needed"), yes=_("Open in Browser"),
+		):
+			open_url(f"https://github.com/{web_repo}/issues/new?template={quote(data['file'])}")
+		return None
+	if kind == "template" and data["kind"] == "form":
+		dialog = IssueFormDialog(parent, data)
+		try:
+			if dialog.ShowModal() == wx.ID_OK:
+				return dialog.result
+		finally:
+			dialog.Destroy()
+		return None
+	template = data or {"title": "", "body": "", "labels": [], "assignees": [], "name": ""}
+	values = ask_form(
+		parent, _("New Issue") if not data else _("New Issue: {name}").format(name=template["name"]),
+		[
+			(_("&Title:"), "title", False, template["title"], True),
+			(_("&Description:"), "body", True, template["body"]),
+			(_("&Labels (optional, comma separated):"), "labels", False, ", ".join(template["labels"])),
+		],
+		ok_label=_("&Create Issue"), extra=issue_files_controls(wrap_label=540),
+	)
+	if not values:
+		return None
+	return {
+		"title": values["title"].strip(), "body": values["body"], "labels": split_names(values["labels"]),
+		"assignees": template["assignees"], "files": values.get("files") or [],
+	}
+
+
+MAX_NEWER = 30
+
+
+def _send(method, url, body):
+	res = gh(method, url, body=body)
+	if not res.ok:
+		raise Failed(res.message)
+	return res.data
+
+
+def _branch(full, ref):
+	info = _get(f"/repos/{full}")
+	if not (info.get("permissions") or {}).get("push"):
+		raise Unsupported(_("You need write access to change the history of this repository."))
+	name = ref or info["default_branch"]
+	head = gh("GET", f"/repos/{full}/git/ref/heads/{q(name, '/')}")
+	if not head.ok:
+		raise Unsupported(_("History can only be changed while you are on a branch."))
+	return name, head.data["object"]["sha"]
+
+
+def _diff(old, new):
+	return {path for path in set(old) | set(new) if old.get(path) != new.get(path)}
+
+
+def _move(full, branch, expected, new):
+	if _get(f"/repos/{full}/git/ref/heads/{q(branch, '/')}")["object"]["sha"] != expected:
+		raise Failed(_("The branch changed while working. Nothing was done. Try again."))
+	_send("PATCH", f"/repos/{full}/git/refs/heads/{q(branch, '/')}", {"sha": new, "force": True})
+
+
+def plan_delete(full, ref, sha):
+	branch, head = _branch(full, ref)
+	listed = {c["sha"]: c for c in _get(f"/repos/{full}/commits", params={"sha": head, "per_page": 100})}
+	chain, at = [], head
+	while True:
+		item = listed.get(at)
+		if item is None or len(chain) > MAX_NEWER:
+			raise Unsupported(_("Only one of the last {count} commits of the branch can be deleted.").format(count=MAX_NEWER))
+		if len(item["parents"]) != 1:
+			raise Unsupported(_("A merge commit, or the first commit, is in the way, so this commit cannot be deleted."))
+		chain.append(item)
+		if at == sha:
+			break
+		at = item["parents"][0]["sha"]
+	base = chain[-1]["parents"][0]["sha"]
+	before = _tree(full, base)
+	previous = _tree(full, sha)
+	changed = _diff(before, previous)
+	newer = list(reversed(chain[:-1]))
+	for commit in newer:
+		tree = _tree(full, commit["sha"])
+		clash = changed & _diff(previous, tree)
+		if clash:
+			raise Unsupported(_("A newer commit also changed {path}, so this commit cannot be deleted safely.").format(
+				path=sorted(clash)[0]))
+		previous = tree
+	return {"branch": branch, "head": head, "base": base, "newer": newer, "before": before, "changed": changed}
+
+
+def apply_delete(full, plan):
+	parent = plan["base"]
+	for commit in plan["newer"]:
+		tree = commit["commit"]["tree"]["sha"]
+		entries = []
+		for path in sorted(plan["changed"]):
+			old = plan["before"].get(path)
+			entries.append({
+				"path": path, "sha": old[0] if old else None,
+				"mode": old[1] if old else "100644", "type": old[2] if old else "blob",
+			})
+		if entries:
+			tree = _send("POST", f"/repos/{full}/git/trees", {"base_tree": tree, "tree": entries})["sha"]
+		parent = _send("POST", f"/repos/{full}/git/commits", {
+			"message": commit["commit"]["message"], "tree": tree, "parents": [parent],
+			"author": commit["commit"]["author"],
+		})["sha"]
+	_move(full, plan["branch"], plan["head"], parent)
+
+
+def apply_clear(full, plan):
+	tree = _get(f"/repos/{full}/git/commits/{plan['head']}")["tree"]["sha"]
+	new = _send("POST", f"/repos/{full}/git/commits", {"message": "Initial commit", "tree": tree, "parents": []})["sha"]
+	_move(full, plan["branch"], plan["head"], new)
+
+
+def _run(window, function, after):
+	def work():
+		try:
+			return Result(200, function(), {})
+		except Exception as e:
+			return Result(-1, str(e), {})
+
+	def done(res):
+		if res.code == 200:
+			after(res.data)
+		else:
+			say(_("History was not changed.") + " " + str(res.data or res.message))
+
+	window.run(work, done)
+
+
+def _ask_and_apply(window, full, plan, question, title, apply):
+	if not confirm(window, question, title, warning=True, default_no=True):
+		say(_("Cancelled. Nothing was changed."))
+		return
+	backup = confirm(
+		window, _("Keep a backup branch with the old history? Choose No Backup only if the old commits must not stay on any branch."),
+		title, yes=_("Keep Backup"), no=_("No Backup"))
+
+	def work():
+		if backup:
+			name = f"backup-{int(time.time())}"
+			_send("POST", f"/repos/{full}/git/refs", {"ref": f"refs/heads/{name}", "sha": plan["head"]})
+		apply(full, plan)
+
+	def finished(_data):
+		say(_("History changed."))
+		window.reload()
+
+	say(_("Working..."))
+	_run(window, work, finished)
+
+
+def delete_commit(window, full, ref, commit):
+	say(_("Checking."))
+	subject = commit["commit"]["message"].split("\n")[0]
+	_run(window, lambda: plan_delete(full, ref, commit["sha"]), lambda plan: _ask_and_apply(
+		window, full, plan,
+		_("Delete the commit '{subject}' and its changes from branch {branch}? This rewrites history, also in every file and folder it changed.").format(
+			subject=subject, branch=plan["branch"]),
+		_("Delete From History"), apply_delete,
+	))
+
+
+def clear_history(window, full, ref):
+	say(_("Checking."))
+
+	def plan():
+		branch, head = _branch(full, ref)
+		return {"branch": branch, "head": head}
+
+	_run(window, plan, lambda found: _ask_and_apply(
+		window, full, found,
+		_("Clear the whole history of branch {branch}, for every file and folder? The files stay as they are now, in one new commit. This rewrites history.").format(
+			branch=found["branch"]),
+		_("Clear All History"), apply_clear,
+	))
+
+
+FILE_MODES = ("100644", "100755")
+
+
+class Unsupported(Exception):
+	pass
+
+
+class Failed(Exception):
+	pass
+
+
+def merge_lines(base, ours, theirs):
+	a, b, c = (t.splitlines(True) for t in (base, ours, theirs))
+	hunks = []
+	for side, other in enumerate((b, c)):
+		for tag, i1, i2, j1, j2 in difflib.SequenceMatcher(None, a, other, autojunk=False).get_opcodes():
+			if tag != "equal":
+				hunks.append((i1, i2, side, other[j1:j2]))
+	hunks.sort(key=lambda h: (h[0], h[1]))
+	groups = []
+	for hunk in hunks:
+		if groups and hunk[0] <= groups[-1][1]:
+			groups[-1][1] = max(groups[-1][1], hunk[1])
+			groups[-1][2].append(hunk)
+		else:
+			groups.append([hunk[0], hunk[1], [hunk]])
+
+	def version(lo, hi, found):
+		out, at = [], lo
+		for i1, i2, _side, new in found:
+			out += a[at:i1] + new
+			at = i2
+		return "".join(out + a[at:hi])
+
+	parts, done = [], 0
+	for lo, hi, found in groups:
+		parts.append("".join(a[done:lo]))
+		mine = [h for h in found if h[2] == 0]
+		other = [h for h in found if h[2] == 1]
+		x, y = version(lo, hi, mine), version(lo, hi, other)
+		if not other or x == y:
+			parts.append(x)
+		elif not mine:
+			parts.append(y)
+		else:
+			parts.append((x, y))
+		done = hi
+	parts.append("".join(a[done:]))
+	return parts
+
+
+def join_both(ours, theirs):
+	if ours and theirs and not ours.endswith("\n"):
+		ours += "\n"
+	return ours + theirs
+
+
+def _get(url, **kwargs):
+	res = gh("GET", url, **kwargs)
+	if not res.ok:
+		raise Failed(res.message)
+	return res.data
+
+
+def _tree(repo, sha):
+	data = _get(f"/repos/{repo}/git/trees/{sha}", params={"recursive": "1"})
+	if data.get("truncated"):
+		raise Unsupported(_("The repository is too large to resolve here."))
+	return {e["path"]: (e["sha"], e["mode"], e["type"]) for e in data["tree"] if e["type"] != "tree"}
+
+
+def _blob(repo, sha):
+	return _get(f"/repos/{repo}/git/blobs/{sha}", accept="application/vnd.github.raw+json", binary=True)
+
+
+def _merge_text(repo, entry):
+	data = _blob(repo, entry[0])
+	try:
+		if b"\0" in data:
+			raise ValueError
+		return data.decode("utf-8")
+	except ValueError:
+		raise Unsupported(_("A conflicting file is not a UTF-8 text file."))
+
+
+def analyze(full, number):
+	pr = _get(f"/repos/{full}/pulls/{number}")
+	head_repo = ((pr.get("head") or {}).get("repo") or {}).get("full_name")
+	if not head_repo:
+		raise Unsupported(_("The repository of this pull request no longer exists."))
+	branch, target = pr["head"]["ref"], pr["base"]["ref"]
+	info = _get(f"/repos/{head_repo}")
+	if not (info.get("permissions") or {}).get("push"):
+		raise Unsupported(_("You need write access to {name}, where the pull request branch is.").format(name=head_repo))
+	ours_sha = pr["head"]["sha"]
+	theirs_sha = _get(f"/repos/{full}/git/ref/heads/{q(target, '/')}")["object"]["sha"]
+	start_sha = _get(f"/repos/{full}/compare/{theirs_sha}...{ours_sha}")["merge_base_commit"]["sha"]
+	start, ours, theirs = _tree(full, start_sha), _tree(head_repo, ours_sha), _tree(full, theirs_sha)
+	plan = {
+		"repo": head_repo, "source": full, "branch": branch, "target": target,
+		"parents": [ours_sha, theirs_sha], "changes": [], "files": [],
+	}
+	for path in sorted(set(start) | set(ours) | set(theirs)):
+		s, o, t = start.get(path), ours.get(path), theirs.get(path)
+		if o == t or t == s:
+			continue
+		if o == s:
+			kept = t or o
+			plan["changes"].append({"path": path, "mode": kept[1], "type": kept[2], "sha": t[0] if t else None})
+			continue
+		if not o or not t:
+			raise Unsupported(_("{path} was deleted or renamed on one side and changed on the other.").format(path=path))
+		if o[1] not in FILE_MODES or t[1] not in FILE_MODES:
+			raise Unsupported(_("{path} is a link or a submodule.").format(path=path))
+		parts = merge_lines(_merge_text(full, s) if s else "", _merge_text(head_repo, o), _merge_text(full, t))
+		mode = t[1] if s and o[1] == s[1] else o[1]
+		plan["files"].append({"path": path, "mode": mode, "parts": parts})
+	return plan
+
+
+def commit(plan):
+	repo, source = plan["repo"], plan["source"]
+	entries = []
+	for change in plan["changes"]:
+		if change["sha"] and change["type"] == "blob" and repo.lower() != source.lower():
+			made = create_blob(repo, _blob(source, change["sha"]))
+			if not made.ok:
+				raise Failed(made.message)
+		entries.append(change)
+	for item in plan["files"]:
+		made = create_blob(repo, "".join(item["parts"]).encode("utf-8"))
+		if not made.ok:
+			raise Failed(made.message)
+		entries.append({"path": item["path"], "mode": item["mode"], "type": "blob", "sha": made.data})
+	tree = _get(f"/repos/{repo}/git/commits/{plan['parents'][0]}")["tree"]["sha"]
+	if entries:
+		res = gh("POST", f"/repos/{repo}/git/trees", body={"base_tree": tree, "tree": entries})
+		if not res.ok:
+			raise Failed(res.message)
+		tree = res.data["sha"]
+	res = gh("POST", f"/repos/{repo}/git/commits", body={
+		"message": f"Merge branch '{plan['target']}' into {plan['branch']}",
+		"tree": tree, "parents": plan["parents"],
+	})
+	if not res.ok:
+		raise Failed(res.message)
+	res = gh("PATCH", f"/repos/{repo}/git/refs/heads/{q(plan['branch'], '/')}", body={"sha": res.data["sha"]})
+	if not res.ok:
+		raise Failed(res.message)
+
+
+class ConflictDialog(AccessibleDialog):
+	def __init__(self, parent, title, ours, theirs, target):
+		super().__init__(parent, title, (700, 500))
+		self.ours, self.theirs = ours, theirs
+		self.result = None
+		self.crlf = "\r\n" in ours + theirs
+		sizer = wx.BoxSizer(wx.VERTICAL)
+		sizer.Add(wx.StaticText(self, label=_("&Both versions:")), 0, wx.ALL, 6)
+		shown = _("Pull request version:\n{ours}\n\nVersion from {target}:\n{theirs}").format(
+			ours=ours or _("(these lines were removed)"), theirs=theirs or _("(these lines were removed)"), target=target)
+		view = wx.TextCtrl(self, value=shown, style=wx.TE_MULTILINE | wx.TE_READONLY | wx.TE_DONTWRAP)
+		sizer.Add(view, 1, wx.EXPAND | wx.ALL, 6)
+		sizer.Add(wx.StaticText(self, label=_("Or &write the final text here:")), 0, wx.ALL, 6)
+		self.edit = wx.TextCtrl(self, value=join_both(ours, theirs), style=wx.TE_MULTILINE | wx.TE_DONTWRAP)
+		sizer.Add(self.edit, 1, wx.EXPAND | wx.ALL, 6)
+		row = wx.WrapSizer(wx.HORIZONTAL)
+		self.add_button(row, _("Keep &pull request version"), lambda e: self.choose(self.ours))
+		self.add_button(row, _("Keep &target version"), lambda e: self.choose(self.theirs))
+		self.add_button(row, _("Keep b&oth"), lambda e: self.choose(join_both(self.ours, self.theirs)))
+		self.add_button(row, _("&Use my text"), lambda e: self.choose(self.written()))
+		row.Add(self.close_button(), 0, wx.ALL, 3)
+		sizer.Add(row, 0, wx.ALL, 6)
+		self.layout(sizer, focus=view)
+
+	def written(self):
+		text = self.edit.GetValue().replace("\r\n", "\n")
+		if text and not text.endswith("\n") and (self.ours + self.theirs).endswith("\n"):
+			text += "\n"
+		return text.replace("\n", "\r\n") if self.crlf else text
+
+	def choose(self, text):
+		self.result = text
+		self.EndModal(wx.ID_OK)
+
+
+def resolve(window, full, number, after):
+	say(_("Checking the conflicts."))
+
+	def attempt(function):
+		def work():
+			try:
+				return Result(200, function(), {})
+			except Unsupported as e:
+				return Result(-1, str(e), {})
+			except Exception as e:
+				return Result(-2, str(e), {})
+		return work
+
+	def analyzed(res):
+		if res.code == -1:
+			if confirm(window, res.data + " " + _("Open the conflict page on GitHub instead?"), _("Resolve Conflicts"), yes=_("Open on GitHub")):
+				open_url(f"https://github.com/{full}/pull/{number}/conflicts")
+			return
+		if res.code != 200:
+			say(_("Could not check the conflicts.") + " " + str(res.data or res.message))
+			return
+		plan = res.data
+		total = sum(isinstance(p, tuple) for f in plan["files"] for p in f["parts"])
+		count = 0
+		for item in plan["files"]:
+			for index, part in enumerate(item["parts"]):
+				if not isinstance(part, tuple):
+					continue
+				count += 1
+				title = _("Conflict {count} of {total}: {path}").format(count=count, total=total, path=item["path"])
+				dialog = ConflictDialog(window, title, part[0], part[1], plan["target"])
+				show_modal(dialog)
+				if dialog.result is None:
+					say(_("Cancelled. Nothing was changed."))
+					return
+				item["parts"][index] = dialog.result
+		text = _("Commit the result to the branch {branch} of {repo}? The pull request is not merged yet.").format(
+			branch=plan["branch"], repo=plan["repo"])
+		if not confirm(window, text, _("Resolve Conflicts"), default_no=True, yes=_("Commit Resolution")):
+			say(_("Cancelled. Nothing was changed."))
+			return
+		say(_("Saving."))
+		window.run(attempt(lambda: commit(plan)), committed)
+
+	def committed(res):
+		if res.code != 200:
+			say(_("The conflicts were not resolved.") + " " + str(res.data or res.message))
+			return
+		say(_("Conflicts resolved. GitHub may take a moment to allow merging."))
+		after()
+
+	window.run(attempt(lambda: analyze(full, number)), analyzed)
+
+
+def _retranslate():
+	_MERGE_STATES.clear()
+	_MERGE_STATES.update({
+	"clean": lambda: _("Ready to merge."),
+	"dirty": lambda: _("Has merge conflicts that must be resolved."),
+	"blocked": lambda: _("Merging is blocked by required reviews or checks."),
+	"behind": lambda: _("The branch is behind its base branch."),
+	"unstable": lambda: _("Some checks are failing, but merging is possible."),
+	"draft": lambda: _("This is a draft and cannot be merged yet."),
+	"has_hooks": lambda: _("Ready to merge."),
+})
+	_CONCLUSIONS.clear()
+	_CONCLUSIONS.update({
+	"success": lambda: _("succeeded"), "failure": lambda: _("failed"), "cancelled": lambda: _("cancelled"),
+	"skipped": lambda: _("skipped"), "timed_out": lambda: _("timed out"), "neutral": lambda: _("neutral"),
+	"action_required": lambda: _("action required"), "stale": lambda: _("stale"),
+	"startup_failure": lambda: _("failed to start"),
+})
+	_STATUSES.clear()
+	_STATUSES.update({
+	"queued": lambda: _("queued"), "in_progress": lambda: _("running"), "waiting": lambda: _("waiting"),
+	"pending": lambda: _("pending"), "requested": lambda: _("requested"),
+})
+
+
+_retranslators.append(_retranslate)
